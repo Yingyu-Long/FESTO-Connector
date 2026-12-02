@@ -3,14 +3,16 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createModbusDatablockPublisher,
+  evaluateDatablockPublishGate,
   isConsistentCylinderCycle,
   extractCylinderCycleTimestamps,
 } from "../server/plc/modbusDatablockPublisher.js";
 
 const config = { mqtt: { host: "broker", port: 1883, qos: 1 } };
 
-// Generates a valid extend-first cylinder cycle starting at `base` ms:
-// MCtrl14_ON (+0) < IPos_OFF (+15) < EPos_ON (+50) <= MCtrl12_ON (+65) < EPos_OFF (+80) < IPos_ON (+110)
+// Generates a valid retract -> extend -> retract cylinder cycle (IPos -> EPos -> IPos)
+// starting at `base` ms:
+// MCtrl14_ON (+0) < IPos_OFF (+15) < EPos_ON (+50) < MCtrl12_ON (+65) < EPos_OFF (+80) < IPos_ON (+110)
 function cycleBlock(base, startAddress = 0, topic = "fb/1", extra = {}) {
   const b = BigInt(base);
   return {
@@ -32,8 +34,8 @@ function cycleBlock(base, startAddress = 0, topic = "fb/1", extra = {}) {
   };
 }
 
-// Generates a valid retract-first cylinder cycle (resting at EPos):
-// MCtrl12_ON (+0) < EPos_OFF (+20) < IPos_ON (+70) <= MCtrl14_ON (+100) < IPos_OFF (+115) < EPos_ON (+160)
+// Generates a retract-first snapshot (resting at EPos where MCtrl12_ON < EPos_ON):
+// MCtrl12_ON (+0) < EPos_OFF (+20) < IPos_ON (+70) < MCtrl14_ON (+100) < IPos_OFF (+115) < EPos_ON (+160)
 function retractFirstCycleBlock(base, startAddress = 0, topic = "fb/1", extra = {}) {
   const b = BigInt(base);
   return {
@@ -55,20 +57,8 @@ function retractFirstCycleBlock(base, startAddress = 0, topic = "fb/1", extra = 
   };
 }
 
-function recordingPublisher(options) {
-  const messages = [];
-  const publish = createModbusDatablockPublisher(async (mqtt, topic, values) => {
-    messages.push({ mqtt, topic, values: JSON.parse(JSON.stringify(values)) });
-    return true;
-  }, options);
-  return { publish, messages };
-}
-
-test("skips zero/uninitialized and torn mid-stroke cycles, publishes only complete consistent cycles", async () => {
-  const { publish, messages } = recordingPublisher();
-
-  // All-zero PLC boot baseline is silently skipped.
-  const zeroBlock = cycleBlock(1000, 0, "fb/1", {
+function zeroBlock(startAddress = 0, topic = "fb/1") {
+  return cycleBlock(1000, startAddress, topic, {
     timestamp_DO_MCtrl14_ON: "0",
     timestamp_DO_MCtrl12_OFF: "0",
     timestamp_DI_IPos_OFF: "0",
@@ -78,10 +68,25 @@ test("skips zero/uninitialized and torn mid-stroke cycles, publishes only comple
     timestamp_DI_EPos_OFF: "0",
     timestamp_DI_IPos_ON: "0",
   });
-  assert.equal(await publish(config, [zeroBlock]), true);
+}
+
+function recordingPublisher(options) {
+  const messages = [];
+  const publish = createModbusDatablockPublisher(async (mqtt, topic, values) => {
+    messages.push({ mqtt, topic, values: JSON.parse(JSON.stringify(values)) });
+    return true;
+  }, options);
+  return { publish, messages };
+}
+
+test("calibrates on startup, skips zero/torn snapshots, and publishes only complete retract->extend->retract cycles", async () => {
+  const { publish, messages } = recordingPublisher();
+
+  // All-zero PLC boot baseline calibrates to zeros without publishing.
+  assert.equal(await publish(config, [zeroBlock()]), true);
   assert.equal(messages.length, 0);
 
-  // First complete cycle publishes.
+  // First complete retract->extend->retract cycle after zero boot publishes immediately.
   const cycle1 = cycleBlock(1000, 0, "fb/1", { cycle_counter: 1 });
   assert.equal(await publish(config, [cycle1]), true);
   assert.equal(messages.length, 1);
@@ -141,23 +146,62 @@ test("skips zero/uninitialized and torn mid-stroke cycles, publishes only comple
   });
 });
 
-test("supports retract-first cycles and arbitrary dwell/stroke times across heterogeneous cylinders", async () => {
-  const { publish, messages } = recordingPublisher();
-  // Retract-first cylinder with long dwell (60s between IPos_ON and MCtrl14_ON)
-  const slowRetractFirst = retractFirstCycleBlock(10000, 0, "fb/retract");
-  slowRetractFirst.values.timestamp_DO_MCtrl14_ON = "70000";
-  slowRetractFirst.values.timestamp_DI_IPos_OFF = "70500";
-  slowRetractFirst.values.timestamp_DI_EPos_ON = "75000";
-  assert.equal(isConsistentCylinderCycle(extractCylinderCycleTimestamps(slowRetractFirst.values)), true);
+test("rejects retract-first and MCtrl12_ON <= EPos_ON, and calibrates mid-cycle startups before publishing", async () => {
+  // 1. Retract-first snapshot (MCtrl12_ON < EPos_ON) must be rejected
+  const retractFirst = retractFirstCycleBlock(10000, 0, "fb/retract");
+  assert.equal(isConsistentCylinderCycle(extractCylinderCycleTimestamps(retractFirst.values)), false);
+  const rfGate = evaluateDatablockPublishGate(retractFirst.values, null);
+  assert.equal(rfGate.eligible, false);
+  assert.equal(rfGate.reason, "INCONSISTENT_CYCLE");
+  assert.match(rfGate.detail, /MCtrl12_ON <= EPos_ON/);
 
-  await publish(config, [slowRetractFirst]);
+  // 2. Equal MCtrl12_ON === EPos_ON must be strictly rejected (requires MCtrl12_ON > EPos_ON)
+  const equalEdge = cycleBlock(1000, 0, "fb/edge", {
+    timestamp_DI_EPos_ON: "1050",
+    timestamp_DO_MCtrl12_ON: "1050",
+  });
+  assert.equal(isConsistentCylinderCycle(extractCylinderCycleTimestamps(equalEdge.values)), false);
+  const equalGate = evaluateDatablockPublishGate(equalEdge.values, null);
+  assert.equal(equalGate.eligible, false);
+  assert.equal(equalGate.reason, "INCONSISTENT_CYCLE");
+  assert.match(equalGate.detail, /MCtrl12_ON <= EPos_ON/);
+
+  // 3. Startup mid-cycle at EPos (retract-first snapshot) calibrates on first home return without publishing,
+  //    then publishes the next full retract -> extend -> retract cycle.
+  const { publish, messages } = recordingPublisher();
+  // Poll 1: cylinder extended at EPos (Cycle 1 retract + Cycle 2 extend -> MCtrl12_ON < EPos_ON)
+  await publish(config, [retractFirst]);
+  assert.equal(messages.length, 0, "must not latch onto retract-first snapshot");
+
+  // Poll 2: cylinder returns home (IPos) -> completes calibration baseline, does NOT publish startup half-cycle
+  const startupHome = cycleBlock(10100, 0, "fb/retract");
+  await publish(config, [startupHome]);
+  assert.equal(messages.length, 0, "calibration snapshot must not be published");
+
+  // Poll 3: still resting at home -> suppressed
+  await publish(config, [startupHome]);
+  assert.equal(messages.length, 0);
+
+  // Poll 4: Cycle 3 extends to EPos (MCtrl12_ON still 10165 < EPos_ON 20050) -> rejected
+  const cycle3AtEpos = {
+    ...startupHome,
+    values: {
+      ...startupHome.values,
+      timestamp_DO_MCtrl14_ON: "20000",
+      timestamp_DI_IPos_OFF: "20015",
+      timestamp_DI_EPos_ON: "20050",
+    },
+  };
+  await publish(config, [cycle3AtEpos]);
+  assert.equal(messages.length, 0);
+
+  // Poll 5: Cycle 3 retracts back to IPos (MCtrl12_ON 20065 > EPos_ON 20050) -> publishes!
+  const cycle3Complete = cycleBlock(20000, 0, "fb/retract", { cycle_counter: 3 });
+  await publish(config, [cycle3Complete]);
   assert.equal(messages.length, 1);
   assert.equal(messages[0].topic, "fb/retract");
-
-  // Next complete retract-first cycle publishes
-  const nextRetractFirst = retractFirstCycleBlock(100000, 0, "fb/retract");
-  await publish(config, [nextRetractFirst]);
-  assert.equal(messages.length, 2);
+  assert.equal(messages[0].values.cycle_counter, 3);
+  assert.ok(messages[0].values.timestamp_DO_MCtrl12_ON > messages[0].values.timestamp_DI_EPos_ON);
 });
 
 test("publishes the example timestamps as JSON numbers with exactly the requested fields", async () => {
@@ -178,10 +222,13 @@ test("publishes the example timestamps as JSON numbers with exactly the requeste
   const timestamps = Object.fromEntries(Object.entries(expected)
     .filter(([name]) => name.startsWith("timestamp_"))
     .map(([name, value]) => [name, String(value)]));
-  const sample = cycleBlock(1000, 0,
-    "festo-ax/pni/Local/MyPC/simulation/MIP/Times", {
-      ...timestamps, cycle_counter: 461, isThisAutomaticMode: false,
-    });
+  const topic = "festo-ax/pni/Local/MyPC/simulation/MIP/Times";
+  // Calibrate on an earlier snapshot first
+  await publish(config, [cycleBlock(1000, 0, topic)]);
+  assert.equal(messages.length, 0);
+  const sample = cycleBlock(1000, 0, topic, {
+    ...timestamps, cycle_counter: 461, isThisAutomaticMode: false,
+  });
   await publish(config, [sample]);
   assert.deepEqual(messages[0].values, expected);
   assert.equal(messages[0].topic, sample.topic);
@@ -193,6 +240,9 @@ test("preserves exact numeric timestamps at the safe integer boundary and detect
   const { publish, messages } = recordingPublisher();
   const maxBase = 9007199254740881n; // maxBase + 110n === 9007199254740991n (Number.MAX_SAFE_INTEGER)
   const nearMax = 9007199254740700n;
+  // Calibrate on an initial baseline, then advance to nearMax -> maxBase -> duplicate maxBase -> PLC clock reset to 100
+  await publish(config, [cycleBlock(500n)]);
+  assert.equal(messages.length, 0);
   for (const base of [nearMax, maxBase, maxBase, 100n]) {
     await publish(config, [cycleBlock(base)]);
   }
@@ -204,6 +254,7 @@ test("preserves exact numeric timestamps at the safe integer boundary and detect
 
 test("rejects unsafe timestamps without publishing rounded values or consuming the baseline", async () => {
   const { publish, messages } = recordingPublisher();
+  await publish(config, [zeroBlock()]);
   for (const value of ["9007199254740992", "9007199254740993", "18446744073709551615"]) {
     await assert.rejects(
       publish(config, [cycleBlock(1000, 0, "fb/1", { timestamp_DI_IPos_ON: value })]),
@@ -222,26 +273,29 @@ test("rejects unsafe timestamps without publishing rounded values or consuming t
 test("test mode publishes every FB on every round and disabling it restores change detection", async () => {
   const { publish, messages } = recordingPublisher();
   const blocks = [cycleBlock(1000), cycleBlock(1000, 58, "fb/2")];
+  // Initial poll calibrates without publishing
   await publish(config, blocks);
+  assert.equal(messages.length, 0);
+  // Test mode bypasses calibration/change gating and publishes every round
   await publish({ ...config, testMode: true }, blocks);
   blocks[0].values.cycle_counter = 42;
   blocks[1] = cycleBlock(2000, 58, "fb/2");
   await publish({ ...config, testMode: true }, blocks);
   assert.deepEqual(
     messages.map((message) => message.topic),
-    ["fb/1", "fb/2", "fb/1", "fb/2", "fb/1", "fb/2"],
+    ["fb/1", "fb/2", "fb/1", "fb/2"],
   );
-  assert.equal(messages[4].values.cycle_counter, 42);
-  assert.equal(messages[5].values.timestamp_DI_IPos_ON, 2110);
-  assert.equal(messages[4].values.isThisAutomaticMode, true);
-  assert.equal(messages[5].values.isThisAutomaticMode, true);
+  assert.equal(messages[2].values.cycle_counter, 42);
+  assert.equal(messages[3].values.timestamp_DI_IPos_ON, 2110);
+  assert.equal(messages[2].values.isThisAutomaticMode, true);
+  assert.equal(messages[3].values.isThisAutomaticMode, true);
 
   await publish({ ...config, testMode: false }, blocks);
-  assert.equal(messages.length, 6);
+  assert.equal(messages.length, 4);
   blocks[0] = cycleBlock(3000, 0, "fb/1");
   await publish({ ...config, testMode: false }, blocks);
-  assert.equal(messages.length, 7);
-  assert.equal(messages[6].topic, "fb/1");
+  assert.equal(messages.length, 5);
+  assert.equal(messages[4].topic, "fb/1");
 });
 
 test("a failed test-mode delivery does not advance the normal-mode baseline", async () => {
@@ -251,6 +305,7 @@ test("a failed test-mode delivery does not advance the normal-mode baseline", as
     attempts++;
     return delivered;
   });
+  await publish({ ...config, testMode: false }, [zeroBlock()]);
   assert.equal(await publish({ ...config, testMode: true }, [cycleBlock(1000)]), false);
   delivered = true;
   assert.equal(await publish({ ...config, testMode: false }, [cycleBlock(1000)]), true);
@@ -271,13 +326,21 @@ test("tracks 66 heterogeneous cylinders independently and publishes concurrently
     return true;
   });
 
-  // 66 cylinders: 60 valid complete cycles, 6 mid-stroke torn cylinders
+  // Initial poll: calibrate 60 cylinders on baseline 500, while 6 cylinders start mid-stroke (uncalibrated)
+  const calibrationRound = Array.from({ length: 66 }, (_, i) => {
+    const b = cycleBlock(500 + i * 5, i * 58, `cyl/${i + 1}`, { cycle_counter: 0 });
+    if (i >= 60) {
+      // Mid-stroke at startup: retract not completed yet (EPos_OFF > IPos_ON)
+      b.values.timestamp_DI_IPos_ON = String(500 + i * 5 + 70);
+    }
+    return b;
+  });
+  assert.equal(await publish(config, calibrationRound), true);
+  assert.equal(deliveredTopics.length, 0, "calibration round must not publish");
+
+  // Round 1: 60 calibrated cylinders advance to cycle 1 (publish concurrently); 6 mid-stroke cylinders return home (calibrate)
   const round1 = Array.from({ length: 66 }, (_, i) => {
     const b = cycleBlock(1000 + i * 5, i * 58, `cyl/${i + 1}`, { cycle_counter: 1 });
-    if (i >= 60) {
-      // Mid-stroke: retract not completed yet (EPos_OFF > IPos_ON)
-      b.values.timestamp_DI_IPos_ON = String(1000 + i * 5 + 70);
-    }
     return b;
   });
 
@@ -285,22 +348,22 @@ test("tracks 66 heterogeneous cylinders independently and publishes concurrently
   assert.equal(await publish(config, round1), true);
   const elapsed = Date.now() - startedAt;
 
-  assert.equal(deliveredTopics.length, 60, "only the 60 complete cycles should publish");
+  assert.equal(deliveredTopics.length, 60, "only the 60 calibrated cylinders with new complete cycles should publish");
   assert.ok(maxInFlight > 1, `expected concurrent MQTT publishing, saw maxInFlight=${maxInFlight}`);
   assert.ok(elapsed < 250, `expected concurrent batch under 250ms, took ${elapsed}ms`);
 
-  // Round 2: cylinders 0..9 advance fast, cylinders 60..65 finish their slow cycle, 10..59 idle
+  // Round 2: cylinders 0..9 advance fast, cylinders 60..65 complete their first full cycle after calibration, 10..59 idle
   deliveredTopics.length = 0;
   const round2 = round1.map((b, i) => {
     if (i < 10) return cycleBlock(5000 + i * 5, i * 58, `cyl/${i + 1}`, { cycle_counter: 2 });
-    if (i >= 60) return cycleBlock(1000 + i * 5, i * 58, `cyl/${i + 1}`, { cycle_counter: 1 });
+    if (i >= 60) return cycleBlock(5000 + i * 5, i * 58, `cyl/${i + 1}`, { cycle_counter: 2 });
     return b;
   });
   assert.equal(await publish(config, round2), true);
   assert.equal(deliveredTopics.length, 16);
 });
 
-test("custom layout mode with standard cylinder timestamps enforces cycle consistency while preserving payload", async () => {
+test("custom layout mode with standard cylinder timestamps calibrates and enforces cycle consistency while preserving payload", async () => {
   const { publish, messages } = recordingPublisher();
   const customConfig = { ...config, layoutMode: "custom" };
   const customBlock = (base, extra = {}) => ({
@@ -313,6 +376,10 @@ test("custom layout mode with standard cylinder timestamps enforces cycle consis
       ...extra,
     },
   });
+
+  // Initial poll calibrates baseline without publishing
+  await publish(customConfig, [customBlock(500)]);
+  assert.equal(messages.length, 0);
 
   // Valid cycle 1 publishes exact custom payload (timestamps remain strings, no isThisAutomaticMode added)
   await publish(customConfig, [customBlock(1000)]);
@@ -337,6 +404,8 @@ test("custom layout mode with standard cylinder timestamps enforces cycle consis
 
 test("tracks FBs independently, even when their timestamps and topics match", async () => {
   const { publish, messages } = recordingPublisher();
+  await publish(config, [cycleBlock(500), cycleBlock(500, 58)]);
+  assert.equal(messages.length, 0);
   await publish(config, [cycleBlock(1000), cycleBlock(1000, 58)]);
   await publish(config, [cycleBlock(1000), cycleBlock(2000, 58, "fb/1", { cycle_counter: 12 })]);
   assert.equal(messages.length, 3);
@@ -351,6 +420,7 @@ test("a failed publish is retried without repeating successfully delivered FBs",
     if (topic === "fb/2" && fail) throw new Error("broker unavailable");
     return true;
   });
+  await publish(config, [cycleBlock(500), cycleBlock(500, 58, "fb/2")]);
   const blocks = [cycleBlock(1000), cycleBlock(1000, 58, "fb/2")];
   await assert.rejects(publish(config, blocks), /broker unavailable/);
   fail = false;
@@ -362,6 +432,8 @@ test("an unconfigured or unsuccessful MQTT delivery does not consume a change", 
   let delivered = false;
   let attempts = 0;
   const publish = createModbusDatablockPublisher(async () => { attempts++; return delivered; });
+  assert.equal(await publish({ mqtt: undefined }, [cycleBlock(500)]), false);
+  await publish(config, [cycleBlock(500)]);
   assert.equal(await publish(config, [cycleBlock(1000)]), false);
   delivered = true;
   assert.equal(await publish(config, [cycleBlock(1000)]), true);
@@ -369,30 +441,44 @@ test("an unconfigured or unsuccessful MQTT delivery does not consume a change", 
   assert.equal(attempts, 2);
 });
 
-test("polling updates preserve the baseline, while a new MQTT destination gets a snapshot", async () => {
+test("polling updates and MQTT broker switches preserve the calibrated baseline and publish the next cycle", async () => {
   const { publish, messages } = recordingPublisher();
+  await publish(config, [cycleBlock(500)]);
   await publish(config, [cycleBlock(1000)]);
   await publish({ ...config, polling: 100 }, [cycleBlock(1000)]);
   assert.equal(messages.length, 1);
+  // Switching to a new broker preserves calibrated baseline: unchanged cycle is not re-sent,
+  // and the very next complete cycle publishes immediately to the new broker.
   await publish({ mqtt: { ...config.mqtt, host: "new-broker" } }, [cycleBlock(1000)]);
+  assert.equal(messages.length, 1);
+  await publish({ mqtt: { ...config.mqtt, host: "new-broker" } }, [cycleBlock(2000)]);
   assert.equal(messages.length, 2);
   assert.equal(messages[1].mqtt.host, "new-broker");
 });
 
-test("new topics and start addresses receive a snapshot; removed FBs forget their baseline", async () => {
+test("new topics and start addresses calibrate independently; removed FBs forget their baseline", async () => {
   const { publish, messages } = recordingPublisher();
+  await publish(config, [cycleBlock(500), cycleBlock(500, 58, "fb/2")]);
   await publish(config, [cycleBlock(1000), cycleBlock(2000, 58, "fb/2")]);
+  assert.equal(messages.length, 2);
+  // New topic calibrates on 1000, then publishes on 1500
   await publish(config, [cycleBlock(1000, 0, "new/topic"), cycleBlock(2000, 58, "fb/2")]);
+  assert.equal(messages.length, 2);
+  await publish(config, [cycleBlock(1500, 0, "new/topic"), cycleBlock(2000, 58, "fb/2")]);
   assert.equal(messages.length, 3);
-  await publish(config, [cycleBlock(1000, 26000, "new/topic")]);
+  // Removed fb/2 forgets baseline; re-adding it recalibrates then publishes next cycle
+  await publish(config, [cycleBlock(1500, 26000, "new/topic")]);
+  await publish(config, [cycleBlock(2000, 26000, "new/topic"), cycleBlock(2000, 58, "fb/2")]);
   assert.equal(messages.length, 4);
-  await publish(config, [cycleBlock(1000, 26000, "new/topic"), cycleBlock(2000, 58, "fb/2")]);
+  await publish(config, [cycleBlock(2000, 26000, "new/topic"), cycleBlock(3000, 58, "fb/2")]);
   assert.equal(messages.length, 5);
 });
 
 test("separate PLC pollers have independent baselines", async () => {
   const first = recordingPublisher();
   const second = recordingPublisher();
+  await first.publish(config, [cycleBlock(500)]);
+  await second.publish(config, [cycleBlock(500)]);
   await first.publish(config, [cycleBlock(1000)]);
   await second.publish(config, [cycleBlock(1000)]);
   await first.publish(config, [cycleBlock(1000)]);

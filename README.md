@@ -1,6 +1,6 @@
 # Easy Connect (FESTO Connector)
 
-面向工业现场的 PLC 数据采集与 MQTT 发布应用（当前版本 **v3.2**），支持 **Modbus TCP**、**Siemens S7** 与 **OPC UA**，内置 **Debug Bot** 用于实时巡检与 AI 辅助排障，提供中英文双语界面。
+面向工业现场的 PLC 数据采集与 MQTT 发布应用（当前版本 **v3.3**），支持 **Modbus TCP**、**Siemens S7** 与 **OPC UA**，内置 **Debug Bot** 用于实时巡检与 AI 辅助排障，提供中英文双语界面。
 
 - 仓库地址：[https://github.com/Yingyu-Long/FESTO-Connector](https://github.com/Yingyu-Long/FESTO-Connector)
 - 离线部署文档：[deploy/README.md](deploy/README.md)
@@ -53,7 +53,7 @@
 
 #### 气缸周期校验与行程耗时计算
 
-正常模式下，Connector 会对 6 个关键时间戳执行周期一致性与全量推进校验（同时兼容先伸出与先缩回两种动作顺序），仅在形成完整新周期时发布 MQTT 消息；基于这 6 个时间戳可计算气缸 4 个关键行程耗时（单位 `ms`）：
+正常模式下，Connector 启动时会先对初始数据完成基线校准（Calibrate），随后仅在 6 个关键时间戳严格满足完整「缩回 → 伸出 → 缩回」单调时序（`0 < MCtrl14_ON < IPos_OFF < EPos_ON < MCtrl12_ON < EPos_OFF < IPos_ON`，确保 `MCtrl12_ON > EPos_ON`）且较上一基线全量推进时，才判定为一组新数据并发布 MQTT 消息；基于这 6 个时间戳可计算气缸 4 个关键行程耗时（单位 `ms`）：
 
 ```text
 t1（伸出响应延迟） = timestamp_DI_IPos_OFF - timestamp_DO_MCtrl14_ON

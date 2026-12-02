@@ -272,7 +272,7 @@ export async function startModbusPoller(rawConfig, namespace = "modbus", options
           fingerprint,
           lastValues: structuredClone(block.values ?? null),
           baselineValidValues: structuredClone(block.values ?? null),
-          lastAcceptedCycle: gate.consistent ? gate.cycle : null,
+          lastAcceptedCycle: gate.calibrationBaseline ?? (gate.consistent ? gate.cycle : null),
           firstSeenAt: observedAt,
           lastDataUpdatedAt: null,
           updateCount: 0,
@@ -314,24 +314,31 @@ export async function startModbusPoller(rawConfig, namespace = "modbus", options
       entry.publishGate = gateSummary;
 
       if (!isInitial) {
-        const passedNewCycle = gate.enforced
-          ? rawChangedThisPoll && Boolean(gate.eligible)
-          : rawChangedThisPoll;
-        if (passedNewCycle) {
-          entry.lastAcceptedCycle = gate.consistent ? gate.cycle : entry.lastAcceptedCycle;
-          entry.lastValidCycleAt = observedAt;
-          entry.validCycleCount += 1;
+        if (!entry.lastAcceptedCycle && gate.calibrationBaseline) {
+          entry.lastAcceptedCycle = gate.calibrationBaseline;
           entry.baselineValidValues = structuredClone(block.values ?? null);
           entry.lastRejectedChangeAt = null;
           entry.changedFieldsSinceValid = [];
-        } else if (rawChangedThisPoll) {
-          // Raw Modbus data changed on this poll, but the publish standard rejected it.
-          entry.lastRejectedChangeAt = observedAt;
-          entry.rejectedChangeCount += 1;
-          entry.changedFieldsSinceValid = diffValueFields(
-            entry.baselineValidValues,
-            block.values,
-          );
+        } else {
+          const passedNewCycle = gate.enforced
+            ? rawChangedThisPoll && Boolean(gate.eligible)
+            : rawChangedThisPoll;
+          if (passedNewCycle) {
+            entry.lastAcceptedCycle = gate.consistent ? gate.cycle : entry.lastAcceptedCycle;
+            entry.lastValidCycleAt = observedAt;
+            entry.validCycleCount += 1;
+            entry.baselineValidValues = structuredClone(block.values ?? null);
+            entry.lastRejectedChangeAt = null;
+            entry.changedFieldsSinceValid = [];
+          } else if (rawChangedThisPoll && gate.reason !== "CALIBRATING") {
+            // Raw Modbus data changed on this poll, but the publish standard rejected it.
+            entry.lastRejectedChangeAt = observedAt;
+            entry.rejectedChangeCount += 1;
+            entry.changedFieldsSinceValid = diffValueFields(
+              entry.baselineValidValues,
+              block.values,
+            );
+          }
         }
       }
 

@@ -152,12 +152,15 @@ test("auto-restores saved Modbus pollers from DB, self-heals offline PLCs, hot-r
   assert.equal(getModbusPollerStatus("plc-66").pollingStatus, "UNHEALTHY");
   assert.equal(messages.length, 0);
 
-  // 2. PLC powers on -> background poller automatically recovers to HEALTHY and publishes without manual Rescan!
+  // 2. PLC powers on -> background poller recovers to HEALTHY, calibrates baseline, then publishes next complete cycle!
   plcOffline = false;
   await waitFor(
-    () => getModbusPollerStatus("plc-66").pollingStatus === "HEALTHY" && messages.length === 1,
+    () => getModbusPollerStatus("plc-66").pollingStatus === "HEALTHY",
     "auto-recovery when PLC comes online",
   );
+  assert.equal(messages.length, 0, "initial read calibrates without publishing pre-existing snapshot");
+  currentWords = makeCycleWords(1500, 2);
+  await waitFor(() => messages.length === 1, "first complete cycle published after calibration");
   assert.equal(messages[0].host, "broker-a");
   assert.equal(messages[0].topic, "cyl/1");
   assert.equal(messages[0].payload.part_number, "CYL-001");
@@ -171,7 +174,7 @@ test("auto-restores saved Modbus pollers from DB, self-heals offline PLCs, hot-r
   assert.equal(noopSummary.mqttUpdated, 0);
   assert.equal(connectCount, connectionsBefore, "must not reconnect on unchanged config");
 
-  // 4. Updating MQTT broker hot-reloads running poller in place and publishes a snapshot to the new broker.
+  // 4. Updating MQTT broker hot-reloads running poller in place, recalibrates, and publishes next cycle to the new broker.
   const updatedMqttConfig = {
     ...savedConfiguration,
     mqttMessageHandler: {
@@ -184,6 +187,7 @@ test("auto-restores saved Modbus pollers from DB, self-heals offline PLCs, hot-r
   const mqttSummary = await syncModbusPollersWithConfiguration(updatedMqttConfig);
   assert.equal(mqttSummary.mqttUpdated, 1);
   assert.equal(connectCount, connectionsBefore, "MQTT update must preserve existing Modbus TCP socket");
+  currentWords = makeCycleWords(2000, 3);
 
   await waitFor(
     () => messages.some((m) => m.host === "broker-b" && m.port === 1884),
@@ -191,7 +195,7 @@ test("auto-restores saved Modbus pollers from DB, self-heals offline PLCs, hot-r
   );
 
   // 5. Importing a new configuration replaces the PLC list: stops removed pollers and starts new ones.
-  currentWords = makeCycleWords(3000, 2, "CYL-002");
+  currentWords = makeCycleWords(3000, 4, "CYL-002");
   const importedConfig = {
     ...updatedMqttConfig,
     messageSources: [
@@ -208,7 +212,7 @@ test("auto-restores saved Modbus pollers from DB, self-heals offline PLCs, hot-r
           blockTopics: ["cyl/new"],
           unitId: "1",
           timeout: "1000",
-          polling: "50",
+          polling: "25",
         },
       },
     ],
@@ -218,6 +222,11 @@ test("auto-restores saved Modbus pollers from DB, self-heals offline PLCs, hot-r
   assert.equal(importSummary.started, 1, "imported PLC poller must be started");
   assert.equal(getModbusPollerStatus("plc-66").pollingStatus, "NOT_CONNECTED");
   assert.equal(getModbusPollerStatus("plc-port-1503").pollingStatus, "HEALTHY");
+  currentWords = makeCycleWords(4000, 5, "CYL-002");
+  await waitFor(
+    () => messages.some((m) => m.topic === "cyl/new"),
+    "new imported PLC publishes after calibration",
+  );
   assert.equal(messages.at(-1).topic, "cyl/new");
   assert.equal(messages.at(-1).payload.part_number, "CYL-002");
 });

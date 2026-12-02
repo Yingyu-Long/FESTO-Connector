@@ -30,8 +30,8 @@ export const DEBUG_BOT_TOOLS = [
         duration_seconds: {
           type: "integer",
           minimum: 1,
-          maximum: 10,
-          description: "Sampling duration in seconds (1–10, default 3).",
+          maximum: 604800,
+          description: "Sampling duration in seconds (default 3; supports seconds, minutes, or hours).",
         },
         max_messages: {
           type: "integer",
@@ -85,7 +85,7 @@ export const DEBUG_BOT_TOOLS = [
         stale_threshold_seconds: {
           type: "number",
           minimum: 1,
-          maximum: 86400,
+          maximum: 2592000,
           description:
             "Flag cylinders that have not updated data for at least this many seconds (default 60).",
         },
@@ -282,7 +282,7 @@ Domain knowledge for Festo Pneumatic Cylinder Datablocks (58 Holding Registers e
   * t2 (Extend Travel) = timestamp_DI_EPos_ON - timestamp_DI_IPos_OFF
   * t3 (Retract Reaction) = timestamp_DI_EPos_OFF - timestamp_DO_MCtrl12_ON
   * t4 (Retract Travel) = timestamp_DI_IPos_ON - timestamp_DI_EPos_OFF
-- Connector only publishes a datablock to MQTT (in normal mode) when all 6 timestamps are > 0, form a consistent monotonic cycle (extend-first or retract-first), and all 6 have progressed since the last published cycle.
+- Connector calibrates an initial baseline at startup (without publishing the pre-existing snapshot), and only publishes a datablock to MQTT (in normal mode) when all 6 timestamps form a strictly monotonic retract -> extend -> retract cycle (0 < MCtrl14_ON < IPos_OFF < EPos_ON < MCtrl12_ON < EPos_OFF < IPos_ON, strictly ensuring MCtrl12_ON > EPos_ON) and all 6 have progressed since the calibrated/last published cycle.
 
 Guidelines:
 - Always call relevant tools to verify live facts before answering; never fabricate PLC statuses, register values, or MQTT messages.

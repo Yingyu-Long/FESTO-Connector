@@ -65,7 +65,6 @@ export function computeCylinderCycleMetrics(values) {
   const t3 = ts.timestamp_DI_EPos_OFF - ts.timestamp_DO_MCtrl12_ON;
   const t4 = ts.timestamp_DI_IPos_ON - ts.timestamp_DI_EPos_OFF;
   const dwellExtendToRetract = ts.timestamp_DO_MCtrl12_ON - ts.timestamp_DI_EPos_ON;
-  const dwellRetractToExtend = ts.timestamp_DO_MCtrl14_ON - ts.timestamp_DI_IPos_ON;
 
   const consistent = unsafeFields.length === 0 && isConsistentCylinderCycle(ts);
   const issues = [];
@@ -81,15 +80,16 @@ export function computeCylinderCycleMetrics(values) {
     const negs = [];
     if (t1 <= 0n) negs.push(`t1(IPos_OFF-MCtrl14_ON)=${t1}`);
     if (t2 <= 0n) negs.push(`t2(EPos_ON-IPos_OFF)=${t2}`);
+    if (dwellExtendToRetract <= 0n) {
+      negs.push(`MCtrl12_ON-EPos_ON=${dwellExtendToRetract} (requires MCtrl12_ON > EPos_ON)`);
+    }
     if (t3 <= 0n) negs.push(`t3(EPos_OFF-MCtrl12_ON)=${t3}`);
     if (t4 <= 0n) negs.push(`t4(IPos_ON-EPos_OFF)=${t4}`);
-    if (negs.length > 0) {
-      issues.push(`Torn/mid-stroke cycle with non-positive duration(s): ${negs.join(", ")}`);
-    } else {
-      issues.push(
-        `Cycle ordering mismatch between extend and retract (MCtrl12_ON-EPos_ON=${dwellExtendToRetract}, MCtrl14_ON-IPos_ON=${dwellRetractToExtend})`,
-      );
-    }
+    issues.push(
+      negs.length > 0
+        ? `Invalid retract→extend→retract cycle ordering: ${negs.join(", ")}`
+        : "Invalid retract→extend→retract cycle ordering",
+    );
   }
 
   const safeNum = (v) =>
@@ -372,11 +372,11 @@ function deriveDefaultSubscriptionTopics(cfg) {
   return ["festo/#", "festo-ax/#", "ax/#"];
 }
 
-export async function subscribeConnectorMqtt({
-  queryFn = defaultQuery,
-  args = {},
-  mqttConnect = mqtt.connect,
-} = {}) {
+const MAX_MQTT_SAMPLER_DURATION_SECONDS = 604800; // 7 days (well within 32-bit timer limit)
+const MAX_STALE_THRESHOLD_SECONDS = 2592000; // 30 days
+const MAX_STORED_MQTT_ANOMALIES = 100;
+
+async function resolveMqttSubscriptionTarget({ queryFn = defaultQuery, args = {} } = {}) {
   const saved = await loadSavedConnectorConfiguration(queryFn);
   const savedMqtt = saved?.configuration
     ? extractMqttConfigFromConfiguration(saved.configuration)
@@ -393,15 +393,15 @@ export async function subscribeConnectorMqtt({
   if (!brokerConfig.host) {
     return {
       ok: false,
-      connected: false,
-      error:
-        "No MQTT broker host is configured in Connector (connector_configurations) and none was provided in tool arguments.",
-      diagnosis: "Configure an MQTT Broker on the Dashboard -> MQTT Connection page first.",
+      errorResult: {
+        ok: false,
+        connected: false,
+        error:
+          "No MQTT broker host is configured in Connector (connector_configurations) and none was provided in tool arguments.",
+        diagnosis: "Configure an MQTT Broker on the Dashboard -> MQTT Connection page first.",
+      },
     };
   }
-
-  const durationSeconds = clamp(args.duration_seconds ?? args.durationSeconds, 3, 1, 10);
-  const maxMessages = Math.round(clamp(args.max_messages ?? args.maxMessages, 70, 1, 200));
 
   let topics = [];
   if (Array.isArray(args.topics)) {
@@ -413,7 +413,121 @@ export async function subscribeConnectorMqtt({
     topics = deriveDefaultSubscriptionTopics(saved?.configuration ?? null);
   }
 
-  const brokerUrl = getMqttBrokerUrl(brokerConfig);
+  return {
+    ok: true,
+    brokerConfig,
+    brokerUrl: getMqttBrokerUrl(brokerConfig),
+    topics,
+  };
+}
+
+function buildMqttSamplingSnapshot({
+  brokerUrl,
+  topics,
+  durationSeconds,
+  startedAt,
+  connectedAt,
+  firstMessageAt,
+  endedAt = null,
+  endsAt = null,
+  totalMessages,
+  topicStats,
+  allAnomalies,
+  status = "completed",
+  stoppedEarly = false,
+  error = null,
+  maxTopics = 40,
+}) {
+  const now = endedAt ?? Date.now();
+  const elapsedRawSec = connectedAt ? Math.max(0, (now - connectedAt) / 1000) : 0;
+  const elapsedSeconds = Number(Math.min(durationSeconds, elapsedRawSec).toFixed(1));
+  const rateDenominatorSec = Math.max(0.1, elapsedRawSec);
+  const remainingSeconds =
+    status === "running" && endsAt ? Math.max(0, Math.ceil((endsAt - now) / 1000)) : 0;
+
+  const topicsSummary = Array.from(topicStats.entries())
+    .slice(0, maxTopics)
+    .map(([topic, stat]) => ({
+      topic,
+      messageCount: stat.count,
+      payloadType: stat.lastInspection.payloadType,
+      validJson: stat.lastInspection.validJson,
+      cycleCounter: stat.lastInspection.cycleCounter ?? undefined,
+      partNumber: stat.lastInspection.partNumber ?? undefined,
+      populatedTimestamps: stat.lastInspection.populatedTimestamps ?? undefined,
+      cycleConsistent: stat.lastInspection.cycleConsistent ?? undefined,
+      durationsMs: stat.lastInspection.durationsMs ?? undefined,
+      anomalies: stat.lastInspection.anomalies,
+      latestSample: stat.lastInspection.sample ?? stat.lastInspection.preview,
+      lastReceivedAt: stat.lastReceivedAt,
+    }));
+
+  const warnings = Array.from(allAnomalies);
+  let diagnosis;
+  if (error) {
+    diagnosis = `MQTT broker error on ${brokerUrl}: ${error}`;
+  } else if (status === "running") {
+    diagnosis =
+      totalMessages === 0
+        ? `Sampling live MQTT traffic on ${brokerUrl} (${Math.floor(elapsedSeconds)}s / ${durationSeconds}s)... waiting for messages.`
+        : `Sampling live MQTT traffic: received ${totalMessages} message(s) across ${topicStats.size} topic(s) at ${(totalMessages / rateDenominatorSec).toFixed(2)} msg/s.`;
+  } else if (totalMessages === 0) {
+    const windowLabel = stoppedEarly ? `${elapsedSeconds}s (stopped early)` : `${durationSeconds}s`;
+    warnings.push(
+      `Connected to MQTT broker ${brokerUrl}, but received 0 messages on [${topics.slice(0, 5).join(", ")}${topics.length > 5 ? ", ..." : ""}] within ${windowLabel}.`,
+    );
+    diagnosis =
+      "Broker connection succeeded, but no messages arrived during the sampling window. Possible causes: PLC pollers are stopped/offline, cylinder timestamps are unchanged or mid-stroke (gated by cycle-consistency check), or the subscribed topics differ from published topics.";
+  } else if (warnings.length > 0) {
+    diagnosis = `Received ${totalMessages} messages across ${topicStats.size} topic(s), with ${warnings.length} payload anomaly warning(s).`;
+  } else {
+    const suffix = stoppedEarly ? ` (stopped after ${elapsedSeconds}s)` : "";
+    diagnosis = `Healthy: received ${totalMessages} valid message(s) across ${topicStats.size} topic(s) at ${(totalMessages / rateDenominatorSec).toFixed(2)} msg/s${suffix}.`;
+  }
+
+  return {
+    ok: !error,
+    connected: Boolean(connectedAt),
+    status,
+    stoppedEarly,
+    brokerUrl,
+    connectLatencyMs: connectedAt ? connectedAt - startedAt : null,
+    firstMessageLatencyMs: connectedAt && firstMessageAt ? firstMessageAt - connectedAt : null,
+    subscribedTopics: topics,
+    durationSeconds,
+    elapsedSeconds,
+    remainingSeconds,
+    totalMessages,
+    uniqueTopicCount: topicStats.size,
+    messagesPerSecond: Number((totalMessages / rateDenominatorSec).toFixed(2)),
+    topicsSummary,
+    warnings,
+    diagnosis,
+    ...(error ? { error } : {}),
+  };
+}
+
+export async function subscribeConnectorMqtt({
+  queryFn = defaultQuery,
+  args = {},
+  mqttConnect = mqtt.connect,
+} = {}) {
+  const target = await resolveMqttSubscriptionTarget({ queryFn, args });
+  if (!target.ok) return target.errorResult;
+
+  const { brokerConfig, brokerUrl, topics } = target;
+  const durationSeconds = clamp(
+    args.duration_seconds ?? args.durationSeconds,
+    3,
+    1,
+    MAX_MQTT_SAMPLER_DURATION_SECONDS,
+  );
+  const rawMaxMessages = args.max_messages ?? args.maxMessages;
+  const maxMessages =
+    rawMaxMessages === 0 || rawMaxMessages === "0"
+      ? Number.POSITIVE_INFINITY
+      : Math.round(clamp(rawMaxMessages, 70, 1, 500));
+
   const connectTimeoutMs = 4000;
   const startedAt = Date.now();
 
@@ -449,55 +563,21 @@ export async function subscribeConnectorMqtt({
       resolve(result);
     };
 
-    const buildSuccessResult = () => {
-      const elapsedSec = Math.max(0.1, (Date.now() - (connectedAt ?? startedAt)) / 1000);
-      const topicsSummary = Array.from(topicStats.entries())
-        .slice(0, 40)
-        .map(([topic, stat]) => ({
-          topic,
-          messageCount: stat.count,
-          payloadType: stat.lastInspection.payloadType,
-          validJson: stat.lastInspection.validJson,
-          cycleCounter: stat.lastInspection.cycleCounter ?? undefined,
-          partNumber: stat.lastInspection.partNumber ?? undefined,
-          populatedTimestamps: stat.lastInspection.populatedTimestamps ?? undefined,
-          cycleConsistent: stat.lastInspection.cycleConsistent ?? undefined,
-          durationsMs: stat.lastInspection.durationsMs ?? undefined,
-          anomalies: stat.lastInspection.anomalies,
-          latestSample: stat.lastInspection.sample ?? stat.lastInspection.preview,
-          lastReceivedAt: stat.lastReceivedAt,
-        }));
-
-      const warnings = Array.from(allAnomalies);
-      let diagnosis;
-      if (totalMessages === 0) {
-        warnings.push(
-          `Connected to MQTT broker ${brokerUrl}, but received 0 messages on [${topics.slice(0, 5).join(", ")}${topics.length > 5 ? ", ..." : ""}] within ${durationSeconds}s.`,
-        );
-        diagnosis =
-          "Broker connection succeeded, but no messages arrived during the sampling window. Possible causes: PLC pollers are stopped/offline, cylinder timestamps are unchanged or mid-stroke (gated by cycle-consistency check), or the subscribed topics differ from published topics.";
-      } else if (warnings.length > 0) {
-        diagnosis = `Received ${totalMessages} messages across ${topicStats.size} topic(s), with ${warnings.length} payload anomaly warning(s).`;
-      } else {
-        diagnosis = `Healthy: received ${totalMessages} valid message(s) across ${topicStats.size} topic(s) at ${(totalMessages / elapsedSec).toFixed(2)} msg/s.`;
-      }
-
-      return {
-        ok: true,
-        connected: true,
+    const buildSuccessResult = () =>
+      buildMqttSamplingSnapshot({
         brokerUrl,
-        connectLatencyMs: connectedAt ? connectedAt - startedAt : null,
-        firstMessageLatencyMs: connectedAt && firstMessageAt ? firstMessageAt - connectedAt : null,
-        subscribedTopics: topics,
+        topics,
         durationSeconds,
+        startedAt,
+        connectedAt,
+        firstMessageAt,
+        endedAt: Date.now(),
         totalMessages,
-        uniqueTopicCount: topicStats.size,
-        messagesPerSecond: Number((totalMessages / elapsedSec).toFixed(2)),
-        topicsSummary,
-        warnings,
-        diagnosis,
-      };
-    };
+        topicStats,
+        allAnomalies,
+        status: "completed",
+        maxTopics: 40,
+      });
 
     connectTimer = setTimeout(() => {
       finish({
@@ -540,7 +620,9 @@ export async function subscribeConnectorMqtt({
       const rawText = payloadBuffer.toString("utf8");
       const inspection = inspectPayload(rawText);
       for (const anomaly of inspection.anomalies) {
-        allAnomalies.add(`${topic}: ${anomaly}`);
+        if (allAnomalies.size < MAX_STORED_MQTT_ANOMALIES) {
+          allAnomalies.add(`${topic}: ${anomaly}`);
+        }
       }
       const existing = topicStats.get(topic);
       if (existing) {
@@ -572,6 +654,231 @@ export async function subscribeConnectorMqtt({
   });
 }
 
+// Managed live MQTT sampler session for Quick Diagnostics (supports seconds, minutes, hours + early stop)
+let latestMqttSamplerSession = null;
+
+export function stopActiveMqttSamplerSession() {
+  if (latestMqttSamplerSession && latestMqttSamplerSession.status === "running") {
+    return latestMqttSamplerSession.stop({ stoppedEarly: true });
+  }
+  return latestMqttSamplerSession ? latestMqttSamplerSession.snapshot() : null;
+}
+
+export function getMqttSamplerSession(sessionId = null) {
+  if (!latestMqttSamplerSession) return null;
+  if (sessionId && sessionId !== "current" && latestMqttSamplerSession.sessionId !== sessionId) {
+    return null;
+  }
+  return latestMqttSamplerSession.snapshot();
+}
+
+export function stopMqttSamplerSession(sessionId = null) {
+  if (!latestMqttSamplerSession) return null;
+  if (sessionId && sessionId !== "current" && latestMqttSamplerSession.sessionId !== sessionId) {
+    return null;
+  }
+  return latestMqttSamplerSession.stop({ stoppedEarly: true });
+}
+
+export async function startMqttSamplerSession({
+  queryFn = defaultQuery,
+  args = {},
+  mqttConnect = mqtt.connect,
+} = {}) {
+  stopActiveMqttSamplerSession();
+
+  const target = await resolveMqttSubscriptionTarget({ queryFn, args });
+  if (!target.ok) {
+    return {
+      ...target.errorResult,
+      sessionId: null,
+      status: "error",
+    };
+  }
+
+  const { brokerConfig, brokerUrl, topics } = target;
+  const durationSeconds = clamp(
+    args.duration_seconds ?? args.durationSeconds,
+    3,
+    1,
+    MAX_MQTT_SAMPLER_DURATION_SECONDS,
+  );
+  const sessionId = `mqtt-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const connectTimeoutMs = 4000;
+  const startedAt = Date.now();
+
+  return new Promise((resolve) => {
+    const client = mqttConnect(brokerUrl, {
+      clientId: `debug-bot-live-${Math.random().toString(16).slice(2, 10)}`,
+      username: brokerConfig.username || undefined,
+      password: brokerConfig.password || undefined,
+      connectTimeout: connectTimeoutMs,
+      reconnectPeriod: 0,
+      clean: true,
+    });
+
+    let initResolved = false;
+    let connectedAt = null;
+    let firstMessageAt = null;
+    let endedAt = null;
+    let endsAt = null;
+    let samplingTimer = null;
+    let connectTimer = null;
+    let totalMessages = 0;
+    let status = "connecting";
+    let stoppedEarly = false;
+    let sessionError = null;
+    const topicStats = new Map();
+    const allAnomalies = new Set();
+
+    const cleanupClient = () => {
+      if (samplingTimer) {
+        clearTimeout(samplingTimer);
+        samplingTimer = null;
+      }
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      try {
+        client.end(true);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    };
+
+    const snapshot = () => ({
+      sessionId,
+      ...buildMqttSamplingSnapshot({
+        brokerUrl,
+        topics,
+        durationSeconds,
+        startedAt,
+        connectedAt,
+        firstMessageAt,
+        endedAt,
+        endsAt,
+        totalMessages,
+        topicStats,
+        allAnomalies,
+        status,
+        stoppedEarly,
+        error: sessionError,
+        maxTopics: 200,
+      }),
+    });
+
+    const finalize = (nextStatus, { early = false, error = null } = {}) => {
+      if (status === "completed" || status === "stopped" || status === "error") {
+        return snapshot();
+      }
+      status = nextStatus;
+      stoppedEarly = early;
+      if (error) sessionError = error;
+      endedAt = Date.now();
+      cleanupClient();
+      return snapshot();
+    };
+
+    const sessionRecord = {
+      sessionId,
+      get status() {
+        return status;
+      },
+      snapshot,
+      stop: ({ stoppedEarly: early = true } = {}) => finalize("stopped", { early }),
+    };
+
+    const resolveInit = (payload) => {
+      if (initResolved) return;
+      initResolved = true;
+      resolve(payload);
+    };
+
+    connectTimer = setTimeout(() => {
+      const errMsg = `MQTT connection timed out after ${connectTimeoutMs}ms`;
+      finalize("error", { error: errMsg });
+      resolveInit({
+        sessionId,
+        ok: false,
+        connected: false,
+        status: "error",
+        brokerUrl,
+        subscribedTopics: topics,
+        durationSeconds,
+        error: errMsg,
+        diagnosis: `Unable to reach MQTT broker at ${brokerUrl}. Check broker host/port, network routing, and firewall.`,
+      });
+    }, connectTimeoutMs);
+
+    client.once("connect", () => {
+      if (status !== "connecting") return;
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      connectedAt = Date.now();
+      client.subscribe(topics, { qos: 0 }, (err) => {
+        if (err) {
+          const errMsg = `MQTT subscribe failed: ${err.message}`;
+          finalize("error", { error: errMsg });
+          resolveInit({
+            sessionId,
+            ok: false,
+            connected: true,
+            status: "error",
+            brokerUrl,
+            subscribedTopics: topics,
+            durationSeconds,
+            error: errMsg,
+            diagnosis:
+              "Connected to broker, but subscription was rejected (check ACL/credentials or topic syntax).",
+          });
+          return;
+        }
+        status = "running";
+        endsAt = Date.now() + durationSeconds * 1000;
+        latestMqttSamplerSession = sessionRecord;
+        samplingTimer = setTimeout(() => {
+          finalize("completed", { early: false });
+        }, durationSeconds * 1000);
+        resolveInit(snapshot());
+      });
+    });
+
+    client.on("message", (topic, payloadBuffer) => {
+      if (status !== "running") return;
+      if (!firstMessageAt) firstMessageAt = Date.now();
+      totalMessages += 1;
+      const rawText = payloadBuffer.toString("utf8");
+      const inspection = inspectPayload(rawText);
+      for (const anomaly of inspection.anomalies) {
+        if (allAnomalies.size < MAX_STORED_MQTT_ANOMALIES) {
+          allAnomalies.add(`${topic}: ${anomaly}`);
+        }
+      }
+      const existing = topicStats.get(topic);
+      if (existing) {
+        existing.count += 1;
+        existing.lastInspection = inspection;
+        existing.lastReceivedAt = new Date().toISOString();
+      } else {
+        topicStats.set(topic, {
+          count: 1,
+          lastInspection: inspection,
+          lastReceivedAt: new Date().toISOString(),
+        });
+      }
+    });
+
+    client.on("error", (error) => {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const result = finalize("error", { error: errMsg });
+      resolveInit(result);
+    });
+  });
+}
+
 // =====================================================================
 // SKILL 2: inspect_modbus_datablocks (Cylinder data freshness / stale duration monitor)
 // =====================================================================
@@ -598,7 +905,7 @@ export function inspectModbusDatablocks({
     };
   }
 
-  const thresholdSec = clamp(staleThresholdSeconds, 60, 1, 86400);
+  const thresholdSec = clamp(staleThresholdSeconds, 60, 1, MAX_STALE_THRESHOLD_SECONDS);
   const thresholdMs = thresholdSec * 1000;
   const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
 

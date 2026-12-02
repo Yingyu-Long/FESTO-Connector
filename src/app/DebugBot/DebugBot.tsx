@@ -185,11 +185,16 @@ interface TestModePublishResult {
 interface MqttSubscribeResult {
   ok: boolean;
   connected: boolean;
+  sessionId?: string | null;
+  status?: "connecting" | "running" | "completed" | "stopped" | "error";
+  stoppedEarly?: boolean;
   brokerUrl?: string;
   connectLatencyMs?: number | null;
   firstMessageLatencyMs?: number | null;
   subscribedTopics?: string[];
   durationSeconds?: number;
+  elapsedSeconds?: number;
+  remainingSeconds?: number;
   totalMessages?: number;
   uniqueTopicCount?: number;
   messagesPerSecond?: number;
@@ -307,6 +312,76 @@ interface SystemHealthResult {
 type DiagTab = "freshness" | "test-mode" | "mqtt" | "backlog" | "audit";
 type FreshnessFilter = "all" | "non_fresh" | "read_failed" | "unchanged" | "rejected" | "fresh";
 type StatusTone = "ok" | "warn" | "error" | null;
+type DurationUnit = "s" | "m" | "h";
+
+const DURATION_UNIT_MULTIPLIER: Record<DurationUnit, number> = {
+  s: 1,
+  m: 60,
+  h: 3600,
+};
+
+const MAX_STALE_THRESHOLD_SECONDS = 2592000;
+const MAX_MQTT_SAMPLER_DURATION_SECONDS = 604800;
+
+function parseDurationToSeconds(
+  rawValue: string,
+  unit: DurationUnit,
+  fallbackSeconds: number,
+  minSeconds = 1,
+  maxSeconds = MAX_MQTT_SAMPLER_DURATION_SECONDS,
+): number {
+  const numeric = Number(rawValue);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return fallbackSeconds;
+  }
+  const total = Math.round(numeric * DURATION_UNIT_MULTIPLIER[unit]);
+  return Math.min(Math.max(total, minSeconds), maxSeconds);
+}
+
+function formatThresholdDuration(seconds: number, zh: boolean): string {
+  if (!Number.isFinite(seconds) || seconds < 60) {
+    const s = Math.max(0, Math.round(seconds));
+    return zh ? `${s} 秒` : `${s}s`;
+  }
+  if (seconds % 3600 === 0) {
+    const h = seconds / 3600;
+    return zh ? `${h} 小时` : `${h}h`;
+  }
+  if (seconds % 60 === 0 && seconds < 3600) {
+    const m = seconds / 60;
+    return zh ? `${m} 分钟` : `${m}m`;
+  }
+  const hours = Math.floor(seconds / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  const remSec = Math.round(seconds % 60);
+  if (hours > 0) {
+    const parts = [zh ? `${hours} 小时` : `${hours}h`];
+    if (mins > 0) parts.push(zh ? `${mins} 分` : `${mins}m`);
+    if (remSec > 0) parts.push(zh ? `${remSec} 秒` : `${remSec}s`);
+    return parts.join(" ");
+  }
+  return zh ? `${mins} 分 ${remSec} 秒` : `${mins}m ${remSec}s`;
+}
+
+function formatTimerClock(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = clamped % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (h > 0) return `${h}:${pad(m)}:${pad(s)}`;
+  if (m > 0) return `${pad(m)}:${pad(s)}`;
+  return `${s}s`;
+}
+
+async function executeDiagnosticTool<T>(tool: string, args: Record<string, unknown> = {}) {
+  const res = await fetch("/api/debug-bot/tool", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tool, arguments: args }),
+  });
+  return (await res.json()) as { ok: boolean; result?: T; error?: string };
+}
 
 function Icon({ name, size = 16, className = "" }: { name: string; size?: number; className?: string }) {
   const common = {
@@ -422,6 +497,12 @@ function Icon({ name, size = 16, className = "" }: { name: string; size?: number
       return (
         <svg {...common}>
           <polygon points="5 3 19 12 5 21 5 3" />
+        </svg>
+      );
+    case "stop":
+      return (
+        <svg {...common}>
+          <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />
         </svg>
       );
     case "zap":
@@ -575,6 +656,10 @@ function formatGateReason(
   switch (reason) {
     case "VALID_CYCLE":
       return zh ? "符合正常发送标准" : "Meets publish standard";
+    case "CALIBRATING":
+      return zh
+        ? "初始基线已校准，等待下一组完整的「缩回→伸出→缩回」周期"
+        : "Initial baseline calibrated; waiting for next complete retract → extend → retract cycle";
     case "NO_CYCLE_GATING":
       return zh ? "自定义布局（无 6 时间戳门控）" : "Custom layout (no cycle gating)";
     case "ZERO_TIMESTAMPS": {
@@ -590,8 +675,8 @@ function formatGateReason(
       return zh ? `时间戳格式非法（${detail || ""}）` : detail || "Invalid timestamp values";
     case "INCONSISTENT_CYCLE":
       return zh
-        ? `6 个时间戳不构成完整单调周期（${detail || "动作中或字节序异常"}）`
-        : detail || "Inconsistent / torn 6-timestamp cycle";
+        ? `不满足「缩回→伸出→缩回」时序（需 MCtrl12_ON > EPos_ON；${detail || "动作中或字节序异常"}）`
+        : detail || "Does not match retract → extend → retract order (requires MCtrl12_ON > EPos_ON)";
     case "PARTIAL_TIMESTAMP_PROGRESSION": {
       const changed = gate?.changedTimestampFields ?? [];
       return zh
@@ -748,11 +833,31 @@ export default function DebugBot() {
 
   // Quick Diagnostics workbench state (works with or without LLM API key)
   const [activeDiagTab, setActiveDiagTab] = useState<DiagTab>("freshness");
-  const [staleThresholdSeconds, setStaleThresholdSeconds] = useState(60);
+  const [staleThresholdValue, setStaleThresholdValue] = useState("60");
+  const [staleThresholdUnit, setStaleThresholdUnit] = useState<DurationUnit>("s");
+  const [freshnessAutoEnabled, setFreshnessAutoEnabled] = useState(false);
+  const [freshnessEverySecondsValue, setFreshnessEverySecondsValue] = useState("5");
   const [datablocksFilter, setDatablocksFilter] = useState<FreshnessFilter>("all");
   const [datablocksSort, setDatablocksSort] = useState<"stale" | "index">("stale");
   const [datablocksDiag, setDatablocksDiag] = useState<DatablocksInspectResult | null>(null);
   const [datablocksLoading, setDatablocksLoading] = useState(false);
+
+  const staleThresholdSeconds = parseDurationToSeconds(
+    staleThresholdValue,
+    staleThresholdUnit,
+    60,
+    1,
+    MAX_STALE_THRESHOLD_SECONDS,
+  );
+  const freshnessEverySeconds = parseDurationToSeconds(
+    freshnessEverySecondsValue,
+    "s",
+    5,
+    1,
+    3600,
+  );
+  const staleThresholdSecondsRef = useRef(staleThresholdSeconds);
+  const freshnessInFlightRef = useRef(false);
 
   // Test Mode (on-demand diagnostic publish, no persistent switch)
   const [modbusTargets, setModbusTargets] = useState<ModbusPollerTarget[]>([]);
@@ -762,9 +867,20 @@ export default function DebugBot() {
   const [testModeLoading, setTestModeLoading] = useState(false);
 
   const [mqttTopicInput, setMqttTopicInput] = useState("");
-  const [mqttDuration, setMqttDuration] = useState(3);
+  const [mqttDurationValue, setMqttDurationValue] = useState("3");
+  const [mqttDurationUnit, setMqttDurationUnit] = useState<DurationUnit>("s");
+  const [mqttSessionId, setMqttSessionId] = useState<string | null>(null);
+  const [mqttStopping, setMqttStopping] = useState(false);
   const [mqttDiag, setMqttDiag] = useState<MqttSubscribeResult | null>(null);
   const [mqttLoading, setMqttLoading] = useState(false);
+
+  const mqttDurationSeconds = parseDurationToSeconds(
+    mqttDurationValue,
+    mqttDurationUnit,
+    3,
+    1,
+    MAX_MQTT_SAMPLER_DURATION_SECONDS,
+  );
 
   // MQTT Broker Backlog Diagnostics state
   const [backlogDuration, setBacklogDuration] = useState(2);
@@ -1057,26 +1173,55 @@ export default function DebugBot() {
     }
   }
 
-  async function callTool<T>(tool: string, args: Record<string, unknown> = {}) {
-    const res = await fetch("/api/debug-bot/tool", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tool, arguments: args }),
-    });
-    return (await res.json()) as { ok: boolean; result?: T; error?: string };
-  }
-
-  async function runDatablocksInspect() {
+  const runDatablocksInspect = useCallback(async (overrideThresholdSeconds?: number) => {
+    if (freshnessInFlightRef.current) return;
+    freshnessInFlightRef.current = true;
     setDatablocksLoading(true);
     try {
-      const data = await callTool<DatablocksInspectResult>("inspect_modbus_datablocks", {
-        stale_threshold_seconds: staleThresholdSeconds,
-      });
+      const data = await executeDiagnosticTool<DatablocksInspectResult>(
+        "inspect_modbus_datablocks",
+        {
+          stale_threshold_seconds: overrideThresholdSeconds ?? staleThresholdSecondsRef.current,
+        },
+      );
       if (data.result) setDatablocksDiag(data.result);
     } finally {
+      freshnessInFlightRef.current = false;
       setDatablocksLoading(false);
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    staleThresholdSecondsRef.current = staleThresholdSeconds;
+  }, [staleThresholdSeconds]);
+
+  useEffect(() => {
+    if (!freshnessAutoEnabled || activeView !== "diagnostics" || activeDiagTab !== "freshness") {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const tick = async () => {
+      await runDatablocksInspect();
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        void tick();
+      }, freshnessEverySeconds * 1000);
+    };
+
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [
+    freshnessAutoEnabled,
+    freshnessEverySeconds,
+    activeView,
+    activeDiagTab,
+    runDatablocksInspect,
+  ]);
 
   async function runTestModePublish() {
     setTestModeLoading(true);
@@ -1107,29 +1252,130 @@ export default function DebugBot() {
 
   async function runMqttSample() {
     setMqttLoading(true);
+    setMqttStopping(false);
     try {
       const topics = mqttTopicInput
         .split(",")
         .map((t) => t.trim())
         .filter(Boolean);
-      const data = await callTool<MqttSubscribeResult>("subscribe_connector_mqtt", {
-        duration_seconds: mqttDuration,
-        ...(topics.length > 0 ? { topics } : {}),
+      const res = await fetch("/api/debug-bot/mqtt-sampler/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          duration_seconds: mqttDurationSeconds,
+          ...(topics.length > 0 ? { topics } : {}),
+        }),
       });
-      if (data.result) {
-        setMqttDiag(data.result);
+      const data = (await res.json()) as MqttSubscribeResult;
+      setMqttDiag(data);
+      if (res.ok && data.sessionId && data.status === "running") {
+        setMqttSessionId(data.sessionId);
       } else {
-        setMqttDiag({ ok: false, connected: false, error: data.error || "Sampling failed" });
+        setMqttSessionId(null);
+        setMqttLoading(false);
       }
-    } finally {
+    } catch (err) {
+      setMqttDiag({
+        ok: false,
+        connected: false,
+        status: "error",
+        error: err instanceof Error ? err.message : "Sampling failed",
+      });
+      setMqttSessionId(null);
       setMqttLoading(false);
     }
   }
 
+  async function stopMqttSample() {
+    if (!mqttLoading) return;
+    setMqttStopping(true);
+    try {
+      const targetId = mqttSessionId || "current";
+      const res = await fetch(`/api/debug-bot/mqtt-sampler/${encodeURIComponent(targetId)}/stop`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const data = (await res.json()) as MqttSubscribeResult;
+        setMqttDiag(data);
+      }
+    } finally {
+      setMqttSessionId(null);
+      setMqttLoading(false);
+      setMqttStopping(false);
+    }
+  }
+
+  // Reattach to an active backend MQTT sampler session if user navigated away and returned
+  useEffect(() => {
+    if (activeView !== "diagnostics" || activeDiagTab !== "mqtt" || mqttLoading || mqttSessionId) {
+      return;
+    }
+    let cancelled = false;
+    void fetch("/api/debug-bot/mqtt-sampler/current", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload: { active?: boolean; session?: MqttSubscribeResult | null } | null) => {
+        if (cancelled || !payload?.session) return;
+        if (payload.session.status === "running" && payload.session.sessionId) {
+          setMqttDiag(payload.session);
+          setMqttSessionId(payload.session.sessionId);
+          setMqttLoading(true);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeView, activeDiagTab, mqttLoading, mqttSessionId]);
+
+  // Poll live MQTT sampler progress while a session is running
+  useEffect(() => {
+    if (!mqttLoading || !mqttSessionId) return;
+    let cancelled = false;
+    let timerId: number | undefined;
+    const pollIntervalMs = (mqttDiag?.durationSeconds ?? mqttDurationSeconds) <= 15 ? 500 : 1000;
+
+    const poll = async () => {
+      try {
+        const res = await fetch(
+          `/api/debug-bot/mqtt-sampler/${encodeURIComponent(mqttSessionId)}`,
+          { cache: "no-store" },
+        );
+        if (cancelled) return;
+        if (!res.ok) {
+          setMqttSessionId(null);
+          setMqttLoading(false);
+          return;
+        }
+        const data = (await res.json()) as MqttSubscribeResult;
+        if (cancelled) return;
+        setMqttDiag(data);
+        if (data.status !== "running") {
+          setMqttSessionId(null);
+          setMqttLoading(false);
+          return;
+        }
+      } catch {
+        if (cancelled) return;
+      }
+      timerId = window.setTimeout(() => {
+        void poll();
+      }, pollIntervalMs);
+    };
+
+    timerId = window.setTimeout(() => {
+      void poll();
+    }, pollIntervalMs);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [mqttLoading, mqttSessionId, mqttDiag?.durationSeconds, mqttDurationSeconds]);
+
   async function runBrokerBacklogCheck() {
     setBacklogLoading(true);
     try {
-      const data = await callTool<MqttBacklogResult>("diagnose_mqtt_broker_backlog", {
+      const data = await executeDiagnosticTool<MqttBacklogResult>("diagnose_mqtt_broker_backlog", {
         duration_seconds: backlogDuration,
         include_loopback_probe: backlogLoopback,
       });
@@ -1162,8 +1408,8 @@ export default function DebugBot() {
     setAuditLoading(true);
     try {
       const [auditRes, healthRes] = await Promise.all([
-        callTool<ConfigAuditResult>("validate_connector_configuration"),
-        callTool<SystemHealthResult>("get_system_runtime_health", { event_limit: 20 }),
+        executeDiagnosticTool<ConfigAuditResult>("validate_connector_configuration"),
+        executeDiagnosticTool<SystemHealthResult>("get_system_runtime_health", { event_limit: 20 }),
       ]);
       if (auditRes.result) setAuditDiag(auditRes.result);
       if (healthRes.result) setHealthDiag(healthRes.result);
@@ -1253,9 +1499,13 @@ export default function DebugBot() {
 
   const mqttTone: StatusTone = !mqttDiag
     ? null
-    : mqttDiag.ok && (mqttDiag.totalMessages ?? 0) > 0
-      ? "ok"
-      : "warn";
+    : mqttDiag.status === "running"
+      ? (mqttDiag.totalMessages ?? 0) > 0
+        ? "ok"
+        : null
+      : mqttDiag.ok && (mqttDiag.totalMessages ?? 0) > 0
+        ? "ok"
+        : "warn";
 
   const backlogTone: StatusTone = !backlogDiag
     ? null
@@ -1595,38 +1845,119 @@ export default function DebugBot() {
                       : "Check cylinder freshness and distinguish PLC read failures, static unchanged data, and partial changes blocked by publish rules."}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="dbot-btn-primary"
-                  disabled={datablocksLoading}
-                  onClick={() => void runDatablocksInspect()}
-                >
-                  <Icon name={datablocksLoading ? "spinner" : "play"} size={14} />
-                  {datablocksLoading
-                    ? zh
-                      ? "检测中…"
-                      : "Checking…"
-                    : zh
-                      ? "开始检测"
-                      : "Check Freshness"}
-                </button>
+                <div className="dbot-panel-actions">
+                  <div
+                    className={`dbot-autorefresh-pill ${freshnessAutoEnabled ? "is-active" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={freshnessAutoEnabled}
+                      className="dbot-autorefresh-switch"
+                      onClick={() => setFreshnessAutoEnabled((prev) => !prev)}
+                      title={
+                        zh
+                          ? freshnessAutoEnabled
+                            ? "点击关闭自动刷新"
+                            : "点击开启自动刷新"
+                          : freshnessAutoEnabled
+                            ? "Disable auto-refresh"
+                            : "Enable auto-refresh"
+                      }
+                    >
+                      <span className="dbot-autorefresh-track" aria-hidden="true">
+                        <span className="dbot-autorefresh-thumb" />
+                      </span>
+                      <span className="dbot-autorefresh-label">
+                        {freshnessAutoEnabled && (
+                          <span className="dbot-live-dot" aria-hidden="true" />
+                        )}
+                        {zh ? "自动" : "Auto"}
+                      </span>
+                    </button>
+                    <span className="dbot-autorefresh-divider" aria-hidden="true" />
+                    <label className="dbot-autorefresh-every">
+                      <span>{zh ? "每" : "Every"}</span>
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        min={1}
+                        max={3600}
+                        step={1}
+                        className="dbot-autorefresh-input"
+                        aria-label={zh ? "自动刷新间隔（秒）" : "Auto-refresh interval (seconds)"}
+                        value={freshnessEverySecondsValue}
+                        onChange={(e) => setFreshnessEverySecondsValue(e.target.value)}
+                        onBlur={() => {
+                          setFreshnessEverySecondsValue(String(freshnessEverySeconds));
+                        }}
+                      />
+                      <span>{zh ? "秒" : "s"}</span>
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    className="dbot-btn-primary"
+                    disabled={datablocksLoading}
+                    onClick={() => void runDatablocksInspect()}
+                  >
+                    <Icon name={datablocksLoading ? "spinner" : "play"} size={14} />
+                    {datablocksLoading
+                      ? zh
+                        ? "检测中…"
+                        : "Checking…"
+                      : zh
+                        ? "开始检测"
+                        : "Check Freshness"}
+                  </button>
+                </div>
               </div>
 
               <div className="dbot-toolbar">
-                <label className="dbot-field-inline is-md">
+                <div className="dbot-field-inline is-duration">
                   <span>{zh ? "超时阈值" : "Stale Threshold"}</span>
-                  <select
-                    value={staleThresholdSeconds}
-                    onChange={(e) => setStaleThresholdSeconds(Number(e.target.value))}
-                  >
-                    <option value={10}>{zh ? "10 秒" : "10s"}</option>
-                    <option value={30}>{zh ? "30 秒" : "30s"}</option>
-                    <option value={60}>{zh ? "1 分钟 (60s)" : "1 min (60s)"}</option>
-                    <option value={300}>{zh ? "5 分钟" : "5 min"}</option>
-                    <option value={900}>{zh ? "15 分钟" : "15 min"}</option>
-                    <option value={3600}>{zh ? "1 小时" : "1 hour"}</option>
-                  </select>
-                </label>
+                  <div className="dbot-duration-field">
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min={1}
+                      step="any"
+                      className="dbot-duration-number"
+                      aria-label={zh ? "超时阈值数值" : "Stale threshold value"}
+                      value={staleThresholdValue}
+                      onChange={(e) => setStaleThresholdValue(e.target.value)}
+                      onBlur={() => {
+                        const parsed = Number(staleThresholdValue);
+                        if (!Number.isFinite(parsed) || parsed <= 0) {
+                          setStaleThresholdValue(staleThresholdUnit === "s" ? "60" : "1");
+                        }
+                      }}
+                    />
+                    <div
+                      className="dbot-unit-segmented"
+                      role="group"
+                      aria-label={zh ? "超时阈值单位" : "Stale threshold unit"}
+                    >
+                      {(
+                        [
+                          ["s", zh ? "秒" : "s"],
+                          ["m", zh ? "分" : "m"],
+                          ["h", zh ? "时" : "h"],
+                        ] as const
+                      ).map(([unit, label]) => (
+                        <button
+                          key={unit}
+                          type="button"
+                          aria-pressed={staleThresholdUnit === unit}
+                          className={`dbot-unit-btn ${staleThresholdUnit === unit ? "is-active" : ""}`}
+                          onClick={() => setStaleThresholdUnit(unit)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
                 <label className="dbot-field-inline is-lg">
                   <span>{zh ? "筛选分类" : "Filter"}</span>
                   <select
@@ -1755,8 +2086,8 @@ export default function DebugBot() {
                             </strong>
                             <small>
                               {zh
-                                ? `阈值 < ${p.summary.staleThresholdSeconds}s`
-                                : `Within ${p.summary.staleThresholdSeconds}s`}
+                                ? `阈值 < ${formatThresholdDuration(p.summary.staleThresholdSeconds, true)}`
+                                : `Within ${formatThresholdDuration(p.summary.staleThresholdSeconds, false)}`}
                             </small>
                           </div>
                           <div className="dbot-kpi-card">
@@ -2168,21 +2499,44 @@ export default function DebugBot() {
                       : "Subscribe to live MQTT topics to validate JSON schema, 6 timestamps, and t1–t4 stroke durations."}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="dbot-btn-primary"
-                  disabled={mqttLoading}
-                  onClick={() => void runMqttSample()}
-                >
-                  <Icon name={mqttLoading ? "spinner" : "radio"} size={14} />
-                  {mqttLoading
-                    ? zh
-                      ? `采样中 (${mqttDuration}s)…`
-                      : `Sampling (${mqttDuration}s)…`
-                    : zh
-                      ? "开始采样"
-                      : "Start Sample"}
-                </button>
+                <div className="dbot-panel-actions">
+                  {mqttLoading && (
+                    <button
+                      type="button"
+                      className="dbot-btn-danger-outline"
+                      disabled={mqttStopping}
+                      onClick={() => void stopMqttSample()}
+                    >
+                      <Icon name={mqttStopping ? "spinner" : "stop"} size={13} />
+                      {mqttStopping
+                        ? zh
+                          ? "停止中…"
+                          : "Stopping…"
+                        : zh
+                          ? "停止采样"
+                          : "Stop"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="dbot-btn-primary"
+                    disabled={mqttLoading}
+                    onClick={() => void runMqttSample()}
+                  >
+                    <Icon name={mqttLoading ? "spinner" : "radio"} size={14} />
+                    {mqttLoading
+                      ? mqttDiag?.status === "running" && mqttDiag.durationSeconds
+                        ? zh
+                          ? `采样中 ${formatTimerClock(mqttDiag.elapsedSeconds ?? 0)} / ${formatTimerClock(mqttDiag.durationSeconds)}`
+                          : `Sampling ${formatTimerClock(mqttDiag.elapsedSeconds ?? 0)} / ${formatTimerClock(mqttDiag.durationSeconds)}`
+                        : zh
+                          ? `采样中 (${formatThresholdDuration(mqttDurationSeconds, true)})…`
+                          : `Sampling (${formatThresholdDuration(mqttDurationSeconds, false)})…`
+                      : zh
+                        ? "开始采样"
+                        : "Start Sample"}
+                  </button>
+                </div>
               </div>
 
               <div className="dbot-toolbar">
@@ -2195,22 +2549,57 @@ export default function DebugBot() {
                   <input
                     type="text"
                     value={mqttTopicInput}
+                    disabled={mqttLoading}
                     onChange={(e) => setMqttTopicInput(e.target.value)}
                     placeholder="festo-ax/pni/#, festo/plc/#"
                   />
                 </label>
-                <label className="dbot-field-inline is-sm">
+                <div className="dbot-field-inline is-duration">
                   <span>{zh ? "采样时长" : "Duration"}</span>
-                  <select
-                    value={mqttDuration}
-                    onChange={(e) => setMqttDuration(Number(e.target.value))}
-                  >
-                    <option value={2}>2s</option>
-                    <option value={3}>3s</option>
-                    <option value={5}>5s</option>
-                    <option value={8}>8s</option>
-                  </select>
-                </label>
+                  <div className={`dbot-duration-field ${mqttLoading ? "is-disabled" : ""}`}>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min={1}
+                      step="any"
+                      disabled={mqttLoading}
+                      className="dbot-duration-number"
+                      aria-label={zh ? "采样时长数值" : "Sampling duration value"}
+                      value={mqttDurationValue}
+                      onChange={(e) => setMqttDurationValue(e.target.value)}
+                      onBlur={() => {
+                        const parsed = Number(mqttDurationValue);
+                        if (!Number.isFinite(parsed) || parsed <= 0) {
+                          setMqttDurationValue(mqttDurationUnit === "s" ? "3" : "1");
+                        }
+                      }}
+                    />
+                    <div
+                      className="dbot-unit-segmented"
+                      role="group"
+                      aria-label={zh ? "采样时长单位" : "Sampling duration unit"}
+                    >
+                      {(
+                        [
+                          ["s", zh ? "秒" : "s"],
+                          ["m", zh ? "分" : "m"],
+                          ["h", zh ? "时" : "h"],
+                        ] as const
+                      ).map(([unit, label]) => (
+                        <button
+                          key={unit}
+                          type="button"
+                          disabled={mqttLoading}
+                          aria-pressed={mqttDurationUnit === unit}
+                          className={`dbot-unit-btn ${mqttDurationUnit === unit ? "is-active" : ""}`}
+                          onClick={() => setMqttDurationUnit(unit)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {!mqttDiag ? (
@@ -2224,11 +2613,47 @@ export default function DebugBot() {
                 </div>
               ) : (
                 <div className="dbot-diag-body">
-                  <div
-                    className={`dbot-diagnosis-banner ${mqttDiag.ok && (mqttDiag.totalMessages ?? 0) > 0 ? "is-ok" : "is-warn"}`}
-                  >
-                    <strong>{mqttDiag.diagnosis || mqttDiag.error}</strong>
-                  </div>
+                  {mqttDiag.status === "running" && mqttDiag.durationSeconds ? (
+                    <div className="dbot-sampler-progress">
+                      <div className="dbot-sampler-progress-head">
+                        <span className="dbot-sampler-live-label">
+                          <span className="dbot-live-dot" aria-hidden="true" />
+                          <strong>
+                            {zh ? "正在实时采样 MQTT" : "Live MQTT sampling in progress"}
+                          </strong>
+                        </span>
+                        <span className="dbot-meta-muted">
+                          {formatTimerClock(mqttDiag.elapsedSeconds ?? 0)} /{" "}
+                          {formatTimerClock(mqttDiag.durationSeconds)} ·{" "}
+                          {zh
+                            ? `剩余 ${formatTimerClock(mqttDiag.remainingSeconds ?? 0)}`
+                            : `${formatTimerClock(mqttDiag.remainingSeconds ?? 0)} left`}
+                        </span>
+                      </div>
+                      <div className="dbot-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={mqttDiag.durationSeconds} aria-valuenow={Math.round(mqttDiag.elapsedSeconds ?? 0)}>
+                        <div
+                          className="dbot-progress-fill"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.max(
+                                2,
+                                ((mqttDiag.elapsedSeconds ?? 0) /
+                                  Math.max(1, mqttDiag.durationSeconds)) *
+                                  100,
+                              ),
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      className={`dbot-diagnosis-banner ${mqttDiag.ok && (mqttDiag.totalMessages ?? 0) > 0 ? "is-ok" : "is-warn"}`}
+                    >
+                      <strong>{mqttDiag.diagnosis || mqttDiag.error}</strong>
+                    </div>
+                  )}
 
                   {mqttDiag.connected && (
                     <div className="dbot-kpi-grid cols-3">

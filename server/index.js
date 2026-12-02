@@ -40,6 +40,12 @@ import {
   listDebugBotTools,
   runDebugBotChat,
 } from "./debugBot/agentEngine.js";
+import {
+  getMqttSamplerSession,
+  startMqttSamplerSession,
+  stopActiveMqttSamplerSession,
+  stopMqttSamplerSession,
+} from "./debugBot/connectorDiagnostics.js";
 import { recordDiagnosticEvent } from "./debugBot/diagnosticLog.js";
 import {
   normalizeOpcuaDataBlocks,
@@ -494,6 +500,50 @@ app.post("/api/debug-bot/backlog/reset", (_request, response) => {
   response.json({ ok: true });
 });
 
+app.post("/api/debug-bot/mqtt-sampler/start", async (request, response) => {
+  try {
+    const body = request.body ?? {};
+    const result = await startMqttSamplerSession({
+      queryFn: query,
+      args: body,
+    });
+    response.status(result.ok ? 200 : 502).json(result);
+  } catch (error) {
+    response.status(error?.status || 500).json({
+      ok: false,
+      connected: false,
+      status: "error",
+      error:
+        error instanceof Error
+          ? error.message
+          : "Failed to start MQTT sampler session",
+    });
+  }
+});
+
+app.get("/api/debug-bot/mqtt-sampler/current", (_request, response) => {
+  const session = getMqttSamplerSession("current");
+  response.json({ active: Boolean(session), session });
+});
+
+app.get("/api/debug-bot/mqtt-sampler/:id", (request, response) => {
+  const session = getMqttSamplerSession(request.params.id);
+  if (!session) {
+    response.status(404).json({ ok: false, error: "MQTT sampler session not found" });
+    return;
+  }
+  response.json(session);
+});
+
+app.post("/api/debug-bot/mqtt-sampler/:id/stop", (request, response) => {
+  const session = stopMqttSamplerSession(request.params.id);
+  if (!session) {
+    response.status(404).json({ ok: false, error: "MQTT sampler session not found" });
+    return;
+  }
+  response.json(session);
+});
+
 app.post("/api/debug-bot/tool", async (request, response) => {
   try {
     const body = request.body ?? {};
@@ -587,6 +637,7 @@ async function shutdown(signal) {
   console.log(`Received ${signal}; closing PLC and MQTT connections...`);
   server.close();
   try {
+    stopActiveMqttSamplerSession();
     await stopAllModbusPollers();
     closeAllMqttClients();
   } finally {

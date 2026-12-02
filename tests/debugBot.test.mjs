@@ -9,8 +9,11 @@ import {
 import {
   computeCylinderCycleMetrics,
   diagnoseMqttBrokerBacklog,
+  getMqttSamplerSession,
   getSystemRuntimeHealth,
   inspectModbusDatablocks,
+  startMqttSamplerSession,
+  stopMqttSamplerSession,
   subscribeConnectorMqtt,
   testPlcAndMqttConnectivity,
   validateConnectorConfiguration,
@@ -482,11 +485,19 @@ test("Debug Bot diagnoses MQTT broker backlog via $SYS metrics, publisher backpr
 test("Debug Bot distinguishes non-fresh cylinder causes: READ_FAILED, DATA_UNCHANGED, and PARTIAL_CHANGE_REJECTED", () => {
   const now = 1_730_000_900_000;
 
-  // Verify publish gate evaluator directly across rejection reasons
+  // Verify publish gate evaluator directly across calibration & rejection reasons
   const baseValues = makeCylinderValues(10000);
-  const baseGate = evaluateDatablockPublishGate(baseValues, null);
-  assert.equal(baseGate.eligible, true);
-  assert.equal(baseGate.reason, "VALID_CYCLE");
+  const calibrationGate = evaluateDatablockPublishGate(baseValues, null);
+  assert.equal(calibrationGate.eligible, false);
+  assert.equal(calibrationGate.reason, "CALIBRATING");
+  assert.ok(calibrationGate.calibrationBaseline);
+
+  const validNextGate = evaluateDatablockPublishGate(
+    makeCylinderValues(15000),
+    calibrationGate.calibrationBaseline,
+  );
+  assert.equal(validNextGate.eligible, true);
+  assert.equal(validNextGate.reason, "VALID_CYCLE");
 
   const zeroGate = evaluateDatablockPublishGate(
     makeCylinderValues(10000, 1, { timestamp_DI_IPos_ON: "0" }),
@@ -503,16 +514,27 @@ test("Debug Bot distinguishes non-fresh cylinder causes: READ_FAILED, DATA_UNCHA
   assert.equal(tornGate.eligible, false);
   assert.equal(tornGate.reason, "INCONSISTENT_CYCLE");
 
+  const equalDwellGate = evaluateDatablockPublishGate(
+    makeCylinderValues(10000, 1, {
+      timestamp_DI_EPos_ON: "10050",
+      timestamp_DO_MCtrl12_ON: "10050",
+    }),
+    calibrationGate.calibrationBaseline,
+  );
+  assert.equal(equalDwellGate.eligible, false);
+  assert.equal(equalDwellGate.reason, "INCONSISTENT_CYCLE");
+  assert.match(equalDwellGate.detail, /MCtrl12_ON <= EPos_ON/);
+
   const unchangedCycleGate = evaluateDatablockPublishGate(
     makeCylinderValues(10000, 1, { cycle_counter: 99 }),
-    baseGate.cycle,
+    calibrationGate.cycle,
   );
   assert.equal(unchangedCycleGate.eligible, false);
   assert.equal(unchangedCycleGate.reason, "CYCLE_NOT_PROGRESSED");
 
   const partialGate = evaluateDatablockPublishGate(
     makeCylinderValues(10000, 1, { timestamp_DI_IPos_ON: "10120" }),
-    baseGate.cycle,
+    calibrationGate.cycle,
   );
   assert.equal(partialGate.eligible, false);
   assert.equal(partialGate.reason, "PARTIAL_TIMESTAMP_PROGRESSION");
@@ -743,4 +765,122 @@ test("Debug Bot supports thinkLevel (off/low/medium/high), extracts <think> reas
   assert.equal("temperature" in anthropicBodies[0], false);
   assert.equal(claudeRes.reasoning, "Step-by-step analysis");
   assert.equal(claudeRes.reply, "Diagnosis ready.");
+});
+
+test("Debug Bot supports multi-hour stale thresholds and managed live MQTT sampler sessions", async () => {
+  // 1. Multi-hour stale threshold (> 24h) is preserved without clamping to 86400s
+  const now = 1_730_500_000_000;
+  const freshness = inspectModbusDatablocks({
+    staleThresholdSeconds: 48 * 3600, // 48 hours = 172800s
+    nowMs: now,
+    getActivePollers: () => [
+      {
+        id: "Line_LongCycle",
+        namespace: "modbus",
+        config: { host: "10.0.0.20", port: 502, unitId: 1, readMode: "Read by Datablocks", polling: 1000 },
+      },
+    ],
+    getStatus: () => ({
+      pollingStatus: "HEALTHY",
+      updatedAt: now,
+      dataBlocks: [
+        {
+          index: 0,
+          startAddress: 0,
+          registerCount: 58,
+          topic: "cyl/long-1",
+          values: makeCylinderValues(10000, 1),
+          firstSeenAt: now - 50 * 3600 * 1000,
+          lastDataUpdatedAt: now - 30 * 3600 * 1000, // 30h ago -> still fresh under 48h threshold
+          updateCount: 2,
+        },
+        {
+          index: 1,
+          startAddress: 58,
+          registerCount: 58,
+          topic: "cyl/long-2",
+          values: makeCylinderValues(10000, 1),
+          firstSeenAt: now - 60 * 3600 * 1000,
+          lastDataUpdatedAt: now - 50 * 3600 * 1000, // 50h ago -> stale under 48h threshold
+          updateCount: 2,
+        },
+      ],
+    }),
+  });
+  assert.equal(freshness.found, true);
+  assert.equal(freshness.pollers[0].summary.staleThresholdSeconds, 172800);
+  assert.equal(freshness.pollers[0].summary.freshCount, 1);
+  assert.equal(freshness.pollers[0].summary.staleCount, 1);
+
+  // 2. Managed MQTT sampler session accepts hours (3600s), captures > 70 msgs without early cap, and stops cleanly
+  const queryFn = async () => ({
+    rows: [
+      {
+        id: "cfg-live",
+        updated_at: new Date(),
+        configuration: {
+          mqttMessageHandler: { uri: "tcp://10.0.0.50:1883" },
+          messageSources: [],
+        },
+      },
+    ],
+    rowCount: 1,
+  });
+
+  let activeEmitter = null;
+  let clientEnded = false;
+  const fakeMqttConnect = () => {
+    const emitter = new EventEmitter();
+    activeEmitter = emitter;
+    emitter.subscribe = (_topics, _opts, cb) => cb(null);
+    emitter.end = () => {
+      clientEnded = true;
+    };
+    setTimeout(() => emitter.emit("connect"), 5);
+    return emitter;
+  };
+
+  const started = await startMqttSamplerSession({
+    queryFn,
+    args: { duration_seconds: 3600, topics: ["festo/test/#"] },
+    mqttConnect: fakeMqttConnect,
+  });
+
+  assert.equal(started.ok, true);
+  assert.equal(started.connected, true);
+  assert.equal(started.status, "running");
+  assert.equal(started.durationSeconds, 3600);
+  assert.ok(started.sessionId);
+
+  // Emit 85 valid messages (> old 70-message cap) while session stays running
+  const vals = makeCylinderValues(1730000000000, 1);
+  const samplePayload = Buffer.from(
+    JSON.stringify({
+      timestamp_DI_IPos_ON: Number(vals.timestamp_DI_IPos_ON),
+      timestamp_DI_IPos_OFF: Number(vals.timestamp_DI_IPos_OFF),
+      timestamp_DI_EPos_ON: Number(vals.timestamp_DI_EPos_ON),
+      timestamp_DI_EPos_OFF: Number(vals.timestamp_DI_EPos_OFF),
+      timestamp_DO_MCtrl12_ON: Number(vals.timestamp_DO_MCtrl12_ON),
+      timestamp_DO_MCtrl12_OFF: Number(vals.timestamp_DO_MCtrl12_OFF),
+      timestamp_DO_MCtrl14_ON: Number(vals.timestamp_DO_MCtrl14_ON),
+      timestamp_DO_MCtrl14_OFF: Number(vals.timestamp_DO_MCtrl14_OFF),
+      cycle_counter: 12,
+      part_number: "CYL-001",
+    }),
+  );
+  for (let i = 0; i < 85; i += 1) {
+    activeEmitter.emit("message", "festo/test/cyl-1", samplePayload);
+  }
+
+  const midSnapshot = getMqttSamplerSession(started.sessionId);
+  assert.equal(midSnapshot.status, "running");
+  assert.equal(midSnapshot.totalMessages, 85);
+  assert.equal(midSnapshot.uniqueTopicCount, 1);
+  assert.equal(clientEnded, false);
+
+  const stopped = stopMqttSamplerSession(started.sessionId);
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.stoppedEarly, true);
+  assert.equal(stopped.totalMessages, 85);
+  assert.equal(clientEnded, true);
 });

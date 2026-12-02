@@ -49,15 +49,16 @@ export function extractCylinderCycleTimestamps(values) {
 }
 
 /**
- * Verifies that the 6 timestamps used to compute the 4 cylinder stroke
- * durations belong to one intact, non-zero, monotonically ordered cycle:
+ * Verifies that the 6 timestamps belong to one intact, strictly monotonic
+ * retract -> extend -> retract cylinder cycle (IPos -> EPos -> IPos):
+ *   0 < DO_MCtrl14_ON < DI_IPos_OFF < DI_EPos_ON < DO_MCtrl12_ON < DI_EPos_OFF < DI_IPos_ON
+ * In particular:
  *   t1 = DI_IPos_OFF - DO_MCtrl14_ON > 0
  *   t2 = DI_EPos_ON  - DI_IPos_OFF   > 0
+ *   DO_MCtrl12_ON > DI_EPos_ON       (strictly > 0)
  *   t3 = DI_EPos_OFF - DO_MCtrl12_ON > 0
  *   t4 = DI_IPos_ON  - DI_EPos_OFF   > 0
- * plus the intermediate dwell transition (>= 0) linking extend and retract.
- * Supports both extend-first (IPos -> EPos -> IPos) and retract-first
- * (EPos -> IPos -> EPos) cylinders regardless of individual stroke speed.
+ * Retract-first / extended-home snapshots (MCtrl12_ON <= EPos_ON) are rejected.
  */
 export function isConsistentCylinderCycle(timestamps) {
   if (!timestamps) return false;
@@ -70,48 +71,40 @@ export function isConsistentCylinderCycle(timestamps) {
     timestamp_DI_IPos_ON: tIPosOn,
   } = timestamps;
 
-  if (
-    t14On <= 0n ||
-    tIPosOff <= 0n ||
-    tEPosOn <= 0n ||
-    t12On <= 0n ||
-    tEPosOff <= 0n ||
-    tIPosOn <= 0n
-  ) {
-    return false;
-  }
-
-  const extendFirst =
+  return (
+    t14On > 0n &&
     t14On < tIPosOff &&
     tIPosOff < tEPosOn &&
-    tEPosOn <= t12On &&
+    tEPosOn < t12On &&
     t12On < tEPosOff &&
-    tEPosOff < tIPosOn;
-
-  const retractFirst =
-    t12On < tEPosOff &&
-    tEPosOff < tIPosOn &&
-    tIPosOn <= t14On &&
-    t14On < tIPosOff &&
-    tIPosOff < tEPosOn;
-
-  return extendFirst || retractFirst;
+    tEPosOff < tIPosOn
+  );
 }
 
 /**
- * Ensures all 6 timestamps moved to a new cycle together (either all advanced
- * strictly forward, or all reset together after a PLC restart/clock reset).
+ * Ensures all 6 timestamps moved to a new cycle together relative to the
+ * calibrated/last-published baseline (either all 6 advanced strictly forward,
+ * or all previously non-zero timestamps reset together after a PLC restart).
  * Partial/torn updates where only a subset of registers changed are rejected.
  */
 export function hasCycleProgressed(previous, current) {
-  if (!previous) return true;
+  if (!previous) return false;
   let allAdvanced = true;
   let allReset = true;
+  let anyRegressed = false;
   for (const name of CYLINDER_CYCLE_TIMESTAMP_FIELDS) {
-    if (!(current[name] > previous[name])) allAdvanced = false;
-    if (!(current[name] < previous[name])) allReset = false;
+    const prev = previous[name];
+    const curr = current[name];
+    if (!(curr > prev)) allAdvanced = false;
+    if (prev === 0n) {
+      if (!(curr > 0n)) allReset = false;
+    } else if (curr < prev) {
+      anyRegressed = true;
+    } else {
+      allReset = false;
+    }
   }
-  return allAdvanced || allReset;
+  return allAdvanced || (allReset && anyRegressed);
 }
 
 function shortTimestampName(fieldName) {
@@ -131,12 +124,13 @@ function describeCycleInconsistency(timestamps) {
   const problems = [];
   if (tIPosOff <= t14On) problems.push("t1 (IPos_OFF <= MCtrl14_ON)");
   if (tEPosOn <= tIPosOff) problems.push("t2 (EPos_ON <= IPos_OFF)");
+  if (t12On <= tEPosOn) problems.push("MCtrl12_ON <= EPos_ON");
   if (tEPosOff <= t12On) problems.push("t3 (EPos_OFF <= MCtrl12_ON)");
   if (tIPosOn <= tEPosOff) problems.push("t4 (IPos_ON <= EPos_OFF)");
   if (problems.length > 0) {
-    return `Stroke timestamps out of order: ${problems.join(", ")}`;
+    return `Invalid retract→extend→retract order: ${problems.join(", ")}`;
   }
-  return "Extend and retract strokes overlap (torn mid-cycle snapshot)";
+  return "Invalid retract→extend→retract cycle snapshot";
 }
 
 function mqttPayload(values) {
@@ -247,17 +241,23 @@ export function evaluateDatablockPublishGate(
   }
 
   if (zeroFields.length > 0) {
+    const allZero = zeroFields.length === CYLINDER_CYCLE_TIMESTAMP_FIELDS.length;
+    const allZeroBaseline =
+      !previousCycle && allZero
+        ? Object.fromEntries(CYLINDER_CYCLE_TIMESTAMP_FIELDS.map((name) => [name, 0n]))
+        : null;
     return {
       enforced: true,
       eligible: false,
       consistent: false,
       progressed: false,
+      calibrating: Boolean(allZeroBaseline),
       reason: "ZERO_TIMESTAMPS",
-      detail:
-        zeroFields.length === CYLINDER_CYCLE_TIMESTAMP_FIELDS.length
-          ? "All 6 cycle timestamps are 0 (uninitialized)"
-          : `${zeroFields.length}/6 cycle timestamps are 0: ${zeroFields.join(", ")}`,
+      detail: allZero
+        ? "All 6 cycle timestamps are 0 (uninitialized)"
+        : `${zeroFields.length}/6 cycle timestamps are 0: ${zeroFields.join(", ")}`,
       cycle: null,
+      calibrationBaseline: allZeroBaseline,
       zeroFields,
       changedTimestampFields: [],
       unchangedTimestampFields: [],
@@ -270,56 +270,77 @@ export function evaluateDatablockPublishGate(
       eligible: false,
       consistent: false,
       progressed: false,
+      calibrating: !previousCycle,
       reason: "INCONSISTENT_CYCLE",
       detail: describeCycleInconsistency(parsed),
       cycle: parsed,
+      calibrationBaseline: null,
       zeroFields: [],
       changedTimestampFields: [],
       unchangedTimestampFields: [],
     };
   }
 
-  if (previousCycle) {
-    const advancedFields = [];
-    const regressedFields = [];
-    const unchangedFields = [];
-    for (const name of CYLINDER_CYCLE_TIMESTAMP_FIELDS) {
-      if (parsed[name] > previousCycle[name]) advancedFields.push(shortTimestampName(name));
-      else if (parsed[name] < previousCycle[name]) regressedFields.push(shortTimestampName(name));
-      else unchangedFields.push(shortTimestampName(name));
-    }
-    const allAdvanced = advancedFields.length === CYLINDER_CYCLE_TIMESTAMP_FIELDS.length;
-    const allReset = regressedFields.length === CYLINDER_CYCLE_TIMESTAMP_FIELDS.length;
+  if (!previousCycle) {
+    return {
+      enforced: true,
+      eligible: false,
+      consistent: true,
+      progressed: false,
+      calibrating: true,
+      reason: "CALIBRATING",
+      detail:
+        "Calibrated initial retract→extend→retract baseline (MCtrl12_ON > EPos_ON); waiting for next complete cycle",
+      cycle: parsed,
+      calibrationBaseline: parsed,
+      zeroFields: [],
+      changedTimestampFields: [],
+      unchangedTimestampFields: [],
+    };
+  }
 
-    if (!allAdvanced && !allReset) {
-      if (unchangedFields.length === CYLINDER_CYCLE_TIMESTAMP_FIELDS.length) {
-        return {
-          enforced: true,
-          eligible: false,
-          consistent: true,
-          progressed: false,
-          reason: "CYCLE_NOT_PROGRESSED",
-          detail: "All 6 cycle timestamps match the last published cycle",
-          cycle: parsed,
-          zeroFields: [],
-          changedTimestampFields: [],
-          unchangedTimestampFields: unchangedFields,
-        };
-      }
-      const changedTimestampFields = [...advancedFields, ...regressedFields];
+  const advancedFields = [];
+  const regressedFields = [];
+  const unchangedFields = [];
+  for (const name of CYLINDER_CYCLE_TIMESTAMP_FIELDS) {
+    if (parsed[name] > previousCycle[name]) advancedFields.push(shortTimestampName(name));
+    else if (parsed[name] < previousCycle[name]) regressedFields.push(shortTimestampName(name));
+    else unchangedFields.push(shortTimestampName(name));
+  }
+  const progressed = hasCycleProgressed(previousCycle, parsed);
+
+  if (!progressed) {
+    if (unchangedFields.length === CYLINDER_CYCLE_TIMESTAMP_FIELDS.length) {
       return {
         enforced: true,
         eligible: false,
         consistent: true,
         progressed: false,
-        reason: "PARTIAL_TIMESTAMP_PROGRESSION",
-        detail: `Only ${changedTimestampFields.length}/6 timestamps changed (${changedTimestampFields.join(", ")}); waiting for all 6 to advance together`,
+        calibrating: false,
+        reason: "CYCLE_NOT_PROGRESSED",
+        detail: "All 6 cycle timestamps match the last published cycle",
         cycle: parsed,
+        calibrationBaseline: null,
         zeroFields: [],
-        changedTimestampFields,
+        changedTimestampFields: [],
         unchangedTimestampFields: unchangedFields,
       };
     }
+    const changedTimestampFields = [...advancedFields, ...regressedFields];
+    return {
+      enforced: true,
+      eligible: false,
+      consistent: true,
+      progressed: false,
+      calibrating: false,
+      reason: "PARTIAL_TIMESTAMP_PROGRESSION",
+      detail: `Only ${changedTimestampFields.length}/6 timestamps changed (${changedTimestampFields.join(", ")}); waiting for all 6 to advance together`,
+      cycle: parsed,
+      calibrationBaseline: null,
+      zeroFields: [],
+      changedTimestampFields,
+      unchangedTimestampFields: unchangedFields,
+    };
   }
 
   return {
@@ -327,9 +348,11 @@ export function evaluateDatablockPublishGate(
     eligible: true,
     consistent: true,
     progressed: true,
+    calibrating: false,
     reason: "VALID_CYCLE",
-    detail: "Complete monotonic 6-timestamp cycle",
+    detail: "Complete monotonic retract→extend→retract cycle (MCtrl12_ON > EPos_ON)",
     cycle: parsed,
+    calibrationBaseline: null,
     zeroFields: [],
     changedTimestampFields: [],
     unchangedTimestampFields: [],
@@ -349,27 +372,16 @@ async function runWithConcurrency(items, concurrency, worker) {
   await Promise.all(runners);
 }
 
-// Keep the last successfully delivered cycle timestamps separately for every FB/DB.
+// Keep the calibrated / last successfully delivered cycle timestamps separately for every FB/DB.
 export function createModbusDatablockPublisher(
   publishPayload,
   { concurrency = DEFAULT_PUBLISH_CONCURRENCY, onRoundEvaluated } = {},
 ) {
   const lastPublished = new Map();
-  let destination;
 
   const blockKey = (block) => JSON.stringify([block.startAddress, block.topic]);
 
   const publish = async (config, dataBlocks) => {
-    const nextDestination = JSON.stringify(
-      ["protocol", "host", "port", "username", "password", "clientId", "qos"].map(
-        (key) => config.mqtt?.[key],
-      ),
-    );
-    if (nextDestination !== destination) {
-      lastPublished.clear();
-      destination = nextDestination;
-    }
-
     const activeKeys = new Set(dataBlocks.map(blockKey));
     for (const key of lastPublished.keys()) {
       if (!activeKeys.has(key)) lastPublished.delete(key);
@@ -400,6 +412,9 @@ export function createModbusDatablockPublisher(
       }
 
       if (gate.enforced && !isTestMode && !gate.eligible) {
+        if (!previousCycle && gate.calibrationBaseline) {
+          lastPublished.set(key, gate.calibrationBaseline);
+        }
         roundReports.set(key, {
           gate,
           attempted: false,
@@ -427,7 +442,7 @@ export function createModbusDatablockPublisher(
     if (tasks.length === 0) {
       if (typeof onRoundEvaluated === "function") onRoundEvaluated(roundReports);
       if (errors.length > 0) throw errors[0];
-      return lastPublished.size > 0 || Boolean(config.mqtt?.host);
+      return Boolean(config.mqtt?.host);
     }
 
     let published = true;

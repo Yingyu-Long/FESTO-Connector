@@ -63,15 +63,19 @@ test("poller keeps reading and updating status while only publishing changed FBs
     }
   };
 
+  // Startup poll calibrates initial baseline without publishing stale pre-existing snapshot
   await startModbusPoller(config);
-  assert.equal(messages.length, 2);
+  assert.equal(messages.length, 0);
+  assert.equal(getModbusPollerStatus(config.id).dataBlocks[0]?.publishGate?.reason, "CALIBRATING");
   assert.equal(getModbusPollerStatus(config.id).dataBlocks[0]?.lastDataUpdatedAt, null);
   assert.equal(typeof getModbusPollerStatus(config.id).dataBlocks[0]?.firstSeenAt, "number");
   assert.equal(getModbusPollerStatus(config.id).dataBlocks[0]?.updateCount, 0);
+
+  // Changing only cycle_counter (timestamps unchanged) is rejected and does not publish
   blocks[0].values.cycle_counter = 25;
   await waitFor(() => getModbusPollerStatus(config.id).dataBlocks[0]?.values.cycle_counter === 25);
   assert.ok(reads >= 2);
-  assert.equal(messages.length, 2);
+  assert.equal(messages.length, 0);
   assert.equal(getModbusPollerStatus(config.id).pollingStatus, "HEALTHY");
   assert.equal(typeof getModbusPollerStatus(config.id).dataBlocks[0]?.lastDataUpdatedAt, "number");
   assert.equal(getModbusPollerStatus(config.id).dataBlocks[0]?.updateCount, 1);
@@ -81,26 +85,39 @@ test("poller keeps reading and updating status while only publishing changed FBs
   assert.equal(getModbusPollerStatus(config.id).dataBlocks[1]?.lastDataUpdatedAt, null);
   assert.equal(getModbusPollerStatus(config.id).dataBlocks[1]?.updateCount, 0);
 
+  // Complete new retract -> extend -> retract cycle on fb/2 publishes immediately
   blocks[1].values = makeCycleValues(2000, 1);
-  await waitFor(() => messages.length === 3);
-  assert.equal(messages[2].topic, "fb/2");
+  await waitFor(() => messages.length === 1);
+  assert.equal(messages[0].topic, "fb/2");
   await startModbusPoller({ ...config, polling: 20 });
-  assert.equal(messages.length, 3, "Save/Rescan must preserve the last published timestamps");
+  assert.equal(messages.length, 1, "Save/Rescan must preserve the last published timestamps");
   assert.equal(connections, 1);
   await testModbusPollerConnection(config);
-  assert.equal(messages.length, 3, "Connection tests must not publish");
+  assert.equal(messages.length, 1, "Connection tests must not publish");
 
   await startModbusPoller({ ...config, readMode: "Read by registers" });
-  assert.equal(messages.length, 4);
+  assert.equal(messages.length, 2);
+  // Returning to datablocks calibrates a new baseline (does not publish until next cycle advances)
   await startModbusPoller(config);
-  assert.equal(messages.length, 6, "Returning to datablocks starts a new baseline");
+  assert.equal(messages.length, 2, "Returning to datablocks calibrates a new baseline");
+  blocks[0].values = makeCycleValues(3000, 2);
+  blocks[1].values = makeCycleValues(3000, 2);
+  await waitFor(() => messages.length === 4);
+
   await stopModbusPoller(config.id);
   await startModbusPoller(config);
-  assert.equal(messages.length, 8, "Restarted acquisition sends fresh snapshots");
+  assert.equal(messages.length, 4, "Restarted acquisition calibrates before publishing");
+  blocks[0].values = makeCycleValues(4000, 3);
+  blocks[1].values = makeCycleValues(4000, 3);
+  await waitFor(() => messages.length === 6);
+
   await startModbusPoller({ ...config, endian: "Little-Endian" });
-  assert.equal(messages.length, 10, "Changing endian republishes even if timestamps match");
+  assert.equal(messages.length, 6, "Changing endian recalibrates baseline");
+  blocks[0].values = makeCycleValues(5000, 4);
+  blocks[1].values = makeCycleValues(5000, 4);
+  await waitFor(() => messages.length === 8);
   await startModbusPoller({ ...config, endian: "Little-Endian" });
-  assert.equal(messages.length, 10, "Saving unchanged endian preserves the baseline");
+  assert.equal(messages.length, 8, "Saving unchanged endian preserves the baseline");
   const testConfig = { ...config, endian: "Little-Endian", testMode: true };
   await startModbusPoller(testConfig);
   const afterEnabling = messages.length;
