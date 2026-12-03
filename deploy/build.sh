@@ -33,8 +33,5 @@ else
   echo 'Existing deploy/.env preserved. Ensure DEPLOY_PLATFORM matches the new image.'
 fi
 
-docker run --rm --platform "$platform" \
-  --mount "type=bind,source=$deploy_dir,target=/delivery" \
-  --entrypoint sha256sum "$app_image" \
-  /delivery/festo-connector-images.tar | sed 's|/delivery/||' > "$archive.sha256"
+rm -f "$archive.sha256"
 echo "Ready: $archive ($platform). Deliver the deploy folder to the customer."

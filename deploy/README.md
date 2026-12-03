@@ -9,7 +9,6 @@
 | 文件 | 说明 |
 | --- | --- |
 | `festo-connector-images.tar` | 离线镜像包（`festo-connector:1.0.2` + `postgres:17-bookworm`） |
-| `festo-connector-images.tar.sha256` | 镜像包 SHA-256 校验值 |
 | `compose.yaml` | Docker Compose 编排文件 |
 | `.env` / `.env.example` | 端口（`APP_PORT`）、数据库密码与平台配置 |
 | `init/01-schema.sql` | 首次启动自动执行的建表 SQL |
